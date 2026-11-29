@@ -398,6 +398,7 @@ class Format3PublicationTests(unittest.TestCase):
         output.mkdir()
         skeleton = dict(id="weapon_rig", data=bone_codec.encode_skeleton([
             ("WeaponRoot", -1, (0, 0, 0), (0, 0, 0, 1), (1, 1, 1)),
+            ("WeaponRoot/Blade", 0, (0, 0, 0), (0, 0, 0, 1), (1, 1, 1)),
         ]))
         samples = [(0, 0, 0, 0, 0, 0, 1, 1, 1, 1)] * 3
         bone_clip = dict(id="shared_swing", skeleton="weapon_rig", speed=1.0,
@@ -405,7 +406,8 @@ class Format3PublicationTests(unittest.TestCase):
             key="F6", autoplay=False, data=bone_codec.encode_animation({
                 "id": "shared_swing", "skeleton": "weapon_rig", "duration": 1.0,
                 "sample_rate": 2, "loop": True,
-                "tracks": [{"path": "WeaponRoot", "samples": samples}],
+                "tracks": [{"path": "WeaponRoot", "samples": samples},
+                           {"path": "WeaponRoot/Blade", "samples": samples}],
             }))
         part = dict(partId="Blade", object="Blade", skeleton="weapon_rig",
             visibilityBindings=[],
@@ -423,6 +425,24 @@ class Format3PublicationTests(unittest.TestCase):
         manifest = (output / "mod.ini").read_text("utf-8")
         self.assertIn("[Animationshared_swing]", manifest)
         self.assertNotIn("[BoneAnimationshared_swing]", manifest)
+        self.assertNotIn("bone.0.skeleton", manifest)
+        self.assertNotIn("bone.0.path", manifest)
+        ini = author_format3.configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
+        ini.optionxform = str
+        ini.read(output / 'mod.ini', encoding='utf-8')
+        with mock.patch.object(author_format3, 'read_skeleton_resource',
+                               wraps=author_format3.read_skeleton_resource) as read_skeleton:
+            clip = author_format3.read_controls_ini(output, ini)['animations']['shared_swing']
+            self.assertEqual(read_skeleton.call_count, 1)
+        self.assertEqual([(track['skeleton'], track['path']) for track in clip['boneTracks']],
+                         [('weapon_rig', 'WeaponRoot'), ('weapon_rig', 'WeaponRoot/Blade')])
+        animation_path = output / ini[ini['Animationshared_swing']['samples']]['path']
+        encoded = bytearray(animation_path.read_bytes())
+        # The first binding contains channel followed by the skeleton node index.
+        struct.pack_into('<Q', encoded, 28, 1)
+        animation_path.write_bytes(encoded)
+        with self.assertRaisesRegex(ValueError, 'Skeleton node identity differs'):
+            author_format3.read_controls_ini(output, ini)
 
         invalid = dict(bone_clip, data=bone_codec.encode_animation({
             "id": "shared_swing", "skeleton": "weapon_rig", "duration": 1.0,
@@ -454,6 +474,17 @@ class Format3PublicationTests(unittest.TestCase):
             "MixedAnimation", [part], [], [], [],
             bone_animations=[bone_clip, second_clip])
         self.assertTrue(merged)
+        multi = self.root / 'multi-animation'
+        multi.mkdir()
+        shield_part = dict(partId='Shield', object='Shield', skeleton='shield_rig',
+                           visibilityExpression=('number', 1.0, '', None, None))
+        result = author_format3.write_format3_directory(
+            multi, 'MixedAnimation', [part, shield_part], {}, [], [], [], [], [],
+            skeletons=[skeleton, second_skeleton], bone_animations=[bone_clip, second_clip])
+        restored = author_format3.read_controls_ini(multi, result['_ini'])['animations']['shared_swing']
+        self.assertEqual({(track['skeleton'], track['path']) for track in restored['boneTracks']},
+                         {('weapon_rig', 'WeaponRoot'), ('weapon_rig', 'WeaponRoot/Blade'),
+                          ('shield_rig', 'ShieldRoot')})
 
     def test_generated_animation_ids_keep_a_nonempty_suffix(self):
         output = self.root / 'generated-animation-ids'
