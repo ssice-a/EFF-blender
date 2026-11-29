@@ -144,6 +144,54 @@ class LodTests(unittest.TestCase):
         self.assertEqual(views[1].data['eiem_target_path'], 'assets/body.fbx')
         self.assertEqual(expanded['bindings'][views[1]], ('$style', [0]))
 
+    def test_hidden_mesh_follows_prefab_lods_when_native_mesh_names_differ(self):
+        base = Mesh(0)
+        base._values.update(eiem_render_asset='Fur_lod0_20',
+                            eiem_render_section='RenderFur_lod0_9')
+        base.data.update(eiem_asset='Fur_lod0_20', eiem_target_asset='Fur_lod0_20',
+                         eiem_source='assets/fur_lod0_20.asset',
+                         eiem_target_path='assets/fur_lod0_20.asset')
+        rows = [dict(type='Mesh', identity='fur0', logicalPath='assets/fur_lod0_20.asset',
+                     name='Fur_lod0_20')]
+        uses = [dict(ownerPath='Model/lod0/Fur_lod0', mesh=dict(identity='fur0'))]
+        for level in range(1, 4):
+            identity = 'fur%d' % level
+            rows.append(dict(type='Mesh', identity=identity, logicalPath='assets/actor.fbx',
+                             name='Fur_lod%d' % level))
+            uses.append(dict(ownerPath='Model/lod%d/Fur_lod%d' % (level, level),
+                             mesh=dict(identity=identity)))
+        rows.append(dict(type='Mesh', identity='other', logicalPath='assets/other.fbx',
+                         name='Fur_lod4_20'))
+        uses.extend([
+            dict(ownerPath='Other/lod0/Fur_lod0', mesh=dict(identity='fur0')),
+            dict(ownerPath='Other/lod4/Fur_lod4', mesh=dict(identity='other')),
+            dict(ownerPath='Shadow/lod1/FurShadow', mesh=dict(identity='fur1')),
+        ])
+        # Multiple consumers can use the same source mesh. The imported
+        # renderer path identifies which branch is selected.
+        base._values['eiem_render_path'] = 'Model/lod0/Fur_lod0'
+        candidates = [base] + eiem_lod.source_mesh_candidates('authoring/body', rows, uses)
+        plan = dict(objects=[base], groups=[], bindings={}, hidden={base})
+
+        self.assertEqual(eiem_lod.lod_levels_for_export([base], candidates, all_levels=True),
+                         [0, 1, 2, 3])
+        expanded = eiem_lod.expand_lod_plan(plan, [0, 1, 2, 3, 4], candidates,
+                                           eiem_lod.mesh_export_target)
+        self.assertEqual({eiem_lod.mesh_export_target(o) for o in expanded['hidden']},
+                         {('assets/fur_lod0_20.asset', 'Fur_lod0_20', 0),
+                          ('assets/actor.fbx', 'Fur_lod1', 1),
+                          ('assets/actor.fbx', 'Fur_lod2', 2),
+                          ('assets/actor.fbx', 'Fur_lod3', 3)})
+        self.assertEqual(set(expanded['objects']), expanded['hidden'])
+
+        # Older imported scenes may only carry the Render section and exact
+        # mesh target. A single native owner branch is enough in that case.
+        del base._values['eiem_render_path']
+        self.assertEqual(eiem_lod.discover_mesh_lods(base, candidates), {0})
+        candidates = [base] + eiem_lod.source_mesh_candidates(
+            'authoring/body', rows, [use for use in uses if not use['ownerPath'].startswith('Other/')])
+        self.assertEqual(eiem_lod.discover_mesh_lods(base, candidates), {0, 1, 2, 3})
+
     def test_discovery_and_template_expansion(self):
         lod0, lod1 = Mesh(0), Mesh(1)
         candidates = [lod0, lod1]

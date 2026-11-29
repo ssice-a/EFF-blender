@@ -1,7 +1,7 @@
 bl_info = {
     "name": "EFF Resource Package",
     "author": "EFF",
-    "version": (0, 50, 39),
+    "version": (0, 50, 40),
     "blender": (5, 2, 0),
     "location": "File > Import/Export > EFF package",
     "category": "Import-Export",
@@ -342,8 +342,9 @@ def _lod_candidates(objects):
     for package in sorted(packages - {''}):
         manifest = Path(package) / 'source/manifest.json'
         if manifest.is_file():
-            resources = json.loads(manifest.read_text('utf-8-sig'))['resources']
-            candidates.extend(lod.source_mesh_candidates(package, resources))
+            source = json.loads(manifest.read_text('utf-8-sig'))
+            candidates.extend(lod.source_mesh_candidates(
+                package, source['resources'], source.get('rendererUses', ())))
     return candidates
 
 

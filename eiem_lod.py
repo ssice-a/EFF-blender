@@ -13,21 +13,31 @@ LOD_TOKEN_RE = re.compile(r"(?<![a-z0-9])lod([0-9]+)(?![a-z0-9])", re.IGNORECASE
 class _SourceMesh:
     type = 'MESH'
 
-    def __init__(self, package, row):
+    def __init__(self, package, row, owner_path=""):
         self.name = row['name']
         self.data = dict(eiem_section='Mesh' + row['name'], eiem_asset=row['name'],
                          eiem_source=row['logicalPath'], eiem_target_asset=row['name'],
                          eiem_target_path=row['logicalPath'])
         self._values = dict(eiem_author_package=str(package), eiem_render_asset=row['name'],
-                            eiem_render_section='Render' + row['name'])
+                            eiem_render_section='Render/' + (owner_path or row['name']),
+                            eiem_render_path=owner_path)
+        self.owner_path = owner_path
 
     def get(self, key, default=None):
         return self._values.get(key, default)
 
 
-def source_mesh_candidates(package, resources):
+def source_mesh_candidates(package, resources, renderer_uses=()):
     """Target metadata from the unpacked source, without importing geometry."""
-    return [_SourceMesh(package, row) for row in resources if row['type'] == 'Mesh']
+    meshes = [row for row in resources if row['type'] == 'Mesh']
+    by_identity = {row['identity']: row for row in meshes if row.get('identity')}
+    candidates = [_SourceMesh(package, row) for row in meshes]
+    for use in renderer_uses:
+        owner_path = use.get('ownerPath', '')
+        row = by_identity.get((use.get('mesh') or {}).get('identity'))
+        if row is not None and len(_lod_levels(owner_path)) == 1:
+            candidates.append(_SourceMesh(package, row, owner_path))
+    return candidates
 
 
 class _VariantData:
@@ -162,12 +172,8 @@ def mesh_export_target(obj):
     return path, asset, level
 
 
-def _replace_lod(value, target_level):
-    value = str(value or "")
-    def replace(match):
-        token = match.group(0)
-        return token[:3] + str(int(target_level))
-    return LOD_TOKEN_RE.sub(replace, value)
+def _package(obj):
+    return str(obj.get("eiem_author_package", "")).replace("\\", "/").casefold()
 
 
 def mesh_lod_family(obj):
@@ -178,7 +184,7 @@ def mesh_lod_family(obj):
     stable family key; source path is only a fallback for legacy records that
     have no asset identity.
     """
-    package = str(obj.get("eiem_author_package", "")).replace("\\", "/").lower()
+    package = _package(obj)
     assets = (obj.get("eiem_render_asset", ""),
               obj.data.get("eiem_target_asset", ""),
               obj.data.get("eiem_asset", ""))
@@ -200,55 +206,82 @@ def _mesh_source_path(obj):
                obj.data.get("eiem_source", "")).replace("\\", "/").strip().casefold()
 
 
-def discover_mesh_lods(obj, candidates):
-    """Discover LODs actually imported for the same resource family."""
+def _mesh_identity(obj):
+    asset = obj.data.get("eiem_target_asset", "") or obj.data.get("eiem_asset", "")
+    return _mesh_source_path(obj), asset
+
+
+def _prefab_lods(obj, source_level, candidates):
+    """Join the exact source Mesh to its Renderer branch and sibling LODs."""
+    package = _package(obj)
+    if not package or source_level is None:
+        return None
+    renderers = [candidate for candidate in candidates
+                 if isinstance(candidate, _SourceMesh) and candidate.owner_path
+                 and _package(candidate) == package]
+    identity = _mesh_identity(obj)
+    owners = {candidate.owner_path for candidate in renderers
+              if mesh_lod_level(candidate) == source_level
+              and _mesh_identity(candidate) == identity}
+    render_path = obj.get("eiem_render_path", "")
+    if render_path in owners:
+        owners = {render_path}
+    if not owners:
+        return None
+    if len(owners) != 1:
+        return {source_level: obj}
+
+    family = LOD_TOKEN_RE.sub("{lod}", owners.pop())
+    by_level = defaultdict(dict)
+    for candidate in renderers:
+        if LOD_TOKEN_RE.sub("{lod}", candidate.owner_path) == family:
+            by_level[mesh_lod_level(candidate)][_mesh_identity(candidate)] = candidate
+    # Only export siblings with an unambiguous logical Mesh target.
+    targets = {level: next(iter(meshes.values())) for level, meshes in by_level.items()
+               if len(meshes) == 1}
+    targets[source_level] = obj
+    return targets
+
+
+def _lod_targets(obj, candidates):
+    source_level = mesh_lod_level(obj)
     if _mesh_lod_is_independent_of_render(obj):
-        level = mesh_lod_level(obj)
-        return {level} if level is not None else set()
+        return {source_level: obj}
+    targets = _prefab_lods(obj, source_level, candidates)
+    if targets is not None:
+        return targets
+
     family = mesh_lod_family(obj)
-    levels = set()
+    source_path = _mesh_source_path(obj)
+    targets = {}
     for candidate in candidates:
         if candidate.type != "MESH" or not candidate.data.get("eiem_section"):
+            continue
+        if isinstance(candidate, _SourceMesh) and candidate.owner_path:
             continue
         if mesh_lod_family(candidate) != family:
             continue
         level = mesh_lod_level(candidate)
-        if level is not None:
-            levels.add(level)
-    return levels
+        if level is None:
+            continue
+        previous = targets.get(level)
+        if (previous is None or (source_path and _mesh_source_path(candidate) == source_path
+                                 and _mesh_source_path(previous) != source_path)):
+            targets[level] = candidate
+    return targets
 
 
-def _lod_variant(obj, target_level, candidates):
-    source_level = mesh_lod_level(obj)
-    if source_level is None:
-        raise ValueError("Mesh %s has no LOD token to replicate" % obj.name)
-    matching = [candidate for candidate in candidates
-                if candidate.type == "MESH"
-                and candidate.data.get("eiem_section")
-                and mesh_lod_family(candidate) == mesh_lod_family(obj)
-                and mesh_lod_level(candidate) == target_level]
-    source_path = _mesh_source_path(obj)
-    observed = next((candidate for candidate in matching
-                     if source_path and _mesh_source_path(candidate) == source_path),
-                    matching[0] if matching else None)
-    object_overrides = {}
-    data_overrides = {}
-    metadata = observed or obj
-    for key in ("eiem_render_asset", "eiem_render_section"):
-        current = metadata.get(key, "")
-        if str(current).strip():
-            object_overrides[key] = (current if observed else
-                                     _replace_lod(current, target_level))
+def discover_mesh_lods(obj, candidates):
+    """Discover LODs actually observed in the source package or imported meshes."""
+    return set(_lod_targets(obj, candidates))
 
-    resource_level = _mesh_resource_lod_level(obj)
-    follows_render_lod = (resource_level is None or resource_level == source_level)
-    if follows_render_lod:
-        for key in ("eiem_section", "eiem_source", "eiem_asset",
-                    "eiem_target_path", "eiem_target_asset"):
-            current = metadata.data.get(key, "")
-            if str(current).strip():
-                data_overrides[key] = (current if observed else
-                                       _replace_lod(current, target_level))
+
+def _lod_variant(obj, target_level, observed):
+    object_keys = ("eiem_render_asset", "eiem_render_section", "eiem_render_path")
+    data_keys = ("eiem_section", "eiem_source", "eiem_asset",
+                 "eiem_target_path", "eiem_target_asset")
+    object_overrides = {key: observed.get(key) for key in object_keys if observed.get(key)}
+    data_overrides = {key: observed.data.get(key) for key in data_keys if observed.data.get(key)}
     return _MeshExportVariant(obj, target_level, object_overrides, data_overrides)
 
 
@@ -271,13 +304,9 @@ def expand_lod_plan(plan, target_levels, candidates, source_identity):
         if source_level is None:
             emitted = [obj]
         else:
-            available = discover_mesh_lods(obj, candidates)
-            emitted = []
-            for target in sorted(target_levels):
-                if target not in available:
-                    continue
-                emitted.append(obj if target == source_level else
-                               _lod_variant(obj, target, candidates))
+            available = _lod_targets(obj, candidates)
+            emitted = [obj if target == source_level else _lod_variant(obj, target, available[target])
+                       for target in sorted(target_levels & available.keys())]
         for variant in emitted:
             variants.append(variant)
             if obj in plan["bindings"]:
