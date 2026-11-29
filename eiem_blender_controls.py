@@ -191,7 +191,7 @@ def validate_switch_key(value):
     names = {
         "INSERT", "DELETE", "HOME", "END", "PAGEUP", "PAGEDOWN",
         "LEFT", "RIGHT", "UP", "DOWN", "SPACE", "ENTER", "ESC",
-        "TAB", "BACKSPACE", "CAPSLOCK", "TILDE",
+        "TAB", "BACKSPACE", "CAPSLOCK", "TILDE", "/", "SLASH",
         "NUMPADPLUS", "NUMPADMINUS", "NUMPADMULTIPLY",
         "NUMPADDIVIDE", "NUMPADDECIMAL",
     }
@@ -201,7 +201,7 @@ def validate_switch_key(value):
         raise ValueError("快捷键无效：" + str(value))
     ordered = [modifier for modifier in ("CTRL", "SHIFT", "ALT")
                if modifier in modifiers]
-    return "+".join(ordered + [key])
+    return "+".join(ordered + ["/" if key == "SLASH" else key])
 
 
 def switch_key_from_event(event):
@@ -227,6 +227,7 @@ def switch_key_from_event(event):
         "PAGE_UP": "PAGEUP", "PAGE_DOWN": "PAGEDOWN",
         "BACK_SPACE": "BACKSPACE", "CAPS_LOCK": "CAPSLOCK",
         "ACCENT_GRAVE": "TILDE",
+        "SLASH": "/",
     }
     key = aliases.get(event_type, event_type)
     modifiers = []
@@ -587,16 +588,16 @@ def mesh_source_identity(obj):
             source.replace("\\", "/").lower(), asset.lower())
 
 
-def plan_switch_export(mesh_objects, scene=None, include_switches=True):
+def plan_switch_export(mesh_objects, scene=None, include_switches=True, target=None):
     """Plan exactly the selected objects; visibility is an explicit action."""
     scene = scene or bpy.context.scene
     selected = set(mesh_objects)
     if not selected:
         raise ValueError("No EFF mesh objects selected")
-    if any(obj.type != "MESH" or not obj.data.get("eiem_section")
+    if any(obj.type != "MESH" or (target is None and not obj.data.get("eiem_section"))
            for obj in selected):
         raise ValueError("所选包含未绑定 EFF 的网格")
-    sources = {obj: mesh_source_identity(obj) for obj in selected}
+    sources = {obj: mesh_source_identity(target if target is not None else obj) for obj in selected}
     hidden = {obj for obj in selected if obj.hide_render}
     for obj in selected:
         if not sources[obj][2]:

@@ -16,7 +16,7 @@ def _valid_prefab_path(value):
 
 
 def write_effect_directory(staging, mod_id, effects, author_format3,
-                           read_native_build, format_io):
+                           read_native_build, format_io, animation_library=None):
     """Write and validate a complete standalone effect-only package."""
     staging = Path(staging).resolve()
     _require(staging.is_dir(), '特效 Mod 暂存目录不存在')
@@ -87,9 +87,10 @@ def write_effect_directory(staging, mod_id, effects, author_format3,
 
     written = author_format3.write_format3_directory(
         staging, mod_id, [], {}, [], [], [], [], package_effects,
-        author_files=author_files, mod_type='effect', extra_resources=extra_resources)
+        author_files=author_files, mod_type='effect', extra_resources=extra_resources,
+        animation_library=animation_library)
     eiem_effect_author_resources.finalize_author_resources(staging, effects, written)
-    manifest = author_format3.read_format3_directory(staging)
+    manifest = author_format3.read_format3_directory(staging, animation_library)
     _require(manifest.get('modType') == 'effect',
              'Format 3 writer did not produce an effect-only Mod')
     return manifest
@@ -97,7 +98,7 @@ def write_effect_directory(staging, mod_id, effects, author_format3,
 
 def publish(destination, effects):
     """Build a validated candidate and transactionally publish it."""
-    from . import eiem_format, eiem_native_export
+    from . import eiem_format, eiem_native_export, eiem_shared_resources
 
     destination = Path(destination).resolve()
     _require(destination.name, '特效 Mod 输出路径无效')
@@ -109,6 +110,7 @@ def publish(destination, effects):
     modules, _ = eiem_native_export.pack_modules()
     author_format3 = modules['author_format3']
     read_native_build = modules['effect_native'].read_native_build
+    animation_library = eiem_shared_resources.native_tool_file('eff_author_assets.dll')
     destination.parent.mkdir(parents=True, exist_ok=True)
     mod_id = destination.name
     previous = eiem_native_export.publication_inventory(destination)
@@ -138,10 +140,10 @@ def publish(destination, effects):
         staging.mkdir()
         candidate = write_effect_directory(
             staging, mod_id, effects, author_format3,
-            read_native_build, eiem_format)
+            read_native_build, eiem_format, animation_library)
 
         def reader(path):
-            return author_format3.read_format3_directory(path)
+            return author_format3.read_format3_directory(path, animation_library)
 
         eiem_native_export.publish(staging, destination, reader, previous=previous,
                                    candidate=candidate)

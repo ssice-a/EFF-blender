@@ -100,10 +100,24 @@ try:
         def prop(self,data,name,**kwargs):
             getattr(data,name);assert name in data.bl_rna.properties
             self.properties.append(name)
-    layout=Layout();model.EFF_PT_shape_animation.draw(SimpleNamespace(layout=layout),bpy.context)
+    layout=Layout()
+    with patch.object(model,'action_channels',side_effect=AssertionError('Panel enumerated Action channels')):
+        model.EFF_PT_shape_animation.draw(SimpleNamespace(layout=layout),bpy.context)
     assert layout.properties.count('hotkey')==1
-    assert all(name=='eiem.animation' or name in {'eiem.animation_group_select','eiem.animation_key'}
+    assert all(name in {'eiem.animation','eiem.animation_group_select','eiem.animation_key','eiem.animation_preview','eiem.import_vmd'}
                for name,_ in layout.operators)
+    assert any(name=='eiem.import_vmd' for name,_ in layout.operators)
+    assert any(name=='eiem.animation_preview' for name,_ in layout.operators)
+    assert any(name=='eiem.animation' and getattr(op,'operation',None)=='EDIT' for name,op in layout.operators)
+    assert any(name=='eiem.animation' and getattr(op,'operation',None)=='ADD' for name,op in layout.operators)
+    assert not any('通道' in label for label in layout.labels)
+    assert 'eiem_animation_show_channels' not in layout.properties
+    model.bone_member_clip(identity,rig).game_clock=True
+    mixed_layout=Layout()
+    model.EFF_PT_shape_animation.draw(SimpleNamespace(layout=mixed_layout),bpy.context)
+    assert 'game_clock' in mixed_layout.properties
+    assert any('关闭「跟随游戏动作」' in label for label in mixed_layout.labels)
+    model.bone_member_clip(identity,rig).game_clock=False
     assert not hasattr(bpy.types,'EFF_PT_material_animation')
     assert not hasattr(bpy.types,'EFF_OT_material_animation')
     assert not hasattr(bpy.types,'EFF_OT_animation_material_import')
@@ -114,6 +128,8 @@ try:
     unbound.data.from_pydata([(0,0,0),(1,0,0),(0,1,0)],[],[(0,1,2)])
     unbound.shape_key_add(name='Basis');bad=unbound.shape_key_add(name='Bad')
     bad.keyframe_insert('value',frame=1);bad.value=1;bad.keyframe_insert('value',frame=31)
+    bad_animation=unbound.data.shape_keys.animation_data
+    model.curves(bad_animation.action,bad_animation.action_slot.handle)[0].data_path='key_blocks["Missing"].value'
     try:model.add_action_channels(clip,[obj,unbound]);raise AssertionError('Invalid shape binding accepted')
     except ValueError:pass
     assert len(model.action_channels(identity))==before
@@ -137,5 +153,43 @@ try:
     assert bpy.ops.eiem.animation(operation='ADD')=={'FINISHED'}
     channels=model.action_channels(model.active_clip(bpy.context).identity)
     assert [row['name'] for row in channels if row['kind']=='SHAPE']==['Pulse','Extra']
-    print('PASS unified Action UI: one native mixed Action, one F6 clip, all channel types, atomic add, removal and reimport')
+    # A second take can reuse the lead Action with a different participant Action.
+    partner=bpy.data.objects.new('Partner',rig.data.copy());bpy.context.collection.objects.link(partner)
+    bpy.context.view_layer.update()
+    partner.pose.bones['Root'].location.y=.5
+    partner.pose.bones['Root'].keyframe_insert('location',frame=1)
+    partner.pose.bones['Root'].location.y=1
+    partner.pose.bones['Root'].keyframe_insert('location',frame=31)
+    partner_action=partner.animation_data.action
+    original=model.active_clip(bpy.context).identity
+    for selected in bpy.context.selected_objects:selected.select_set(False)
+    rig.select_set(True);partner.select_set(True)
+    bpy.context.view_layer.objects.active=rig
+    assert bpy.ops.eiem.animation(operation='CREATE')=={'FINISHED'}
+    first=model.active_clip(bpy.context)
+    assert first.identity!=original and model.source_actions(first.identity)=={action,partner_action}
+    first.hotkey='F7'
+    partner.animation_data.action=None
+    partner.pose.bones['Root'].location.y=-.5
+    partner.pose.bones['Root'].keyframe_insert('location',frame=1)
+    partner.pose.bones['Root'].location.y=-1
+    partner.pose.bones['Root'].keyframe_insert('location',frame=31)
+    alternative=partner.animation_data.action
+    assert bpy.ops.eiem.animation(operation='CREATE')=={'FINISHED'}
+    second=model.active_clip(bpy.context);second.hotkey='F7'
+    assert second.identity!=first.identity
+    assert model.source_actions(second.identity)=={action,alternative}
+    assert model.source_actions(first.identity)=={action,partner_action}
+    assert len(model.all_groups())==3
+    lead_skeleton,partner_skeleton='Lead','Partner'
+    records={rig:addon.skeleton_author_nodes(rig),partner:addon.skeleton_author_nodes(partner)}
+    export=addon.eiem_animation_mod.Export(obj,'Fixture',15,'',True)
+    tracks,_,_=export.compile(addon,[],rig,records,{rig:lead_skeleton,partner:partner_skeleton},True)
+    state=author_format3._controls_resource('Takes',[],[],[],[],bone_animations=tracks,return_state=True)
+    for clip in (first,second):
+        result=state['animations'][clip.identity]
+        assert result['key']=='F7' and result['clock']=='clip'
+        assert {row['skeleton'] for row in result['boneTracks']}=={lead_skeleton,partner_skeleton}
+    assert not any(row[0].startswith('KeyAnimation') for row in state['bindings'])
+    print('PASS animation groups: reuse the lead Action with alternative partner Actions and compile both shared-key takes')
 finally:addon.unregister()

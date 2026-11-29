@@ -1,10 +1,6 @@
 """Author Empty dependencies. Mesh targeting and mount ownership stay separate."""
-import json
 import math
-import subprocess
-import tempfile
 import uuid
-from pathlib import Path
 import bpy
 from mathutils import Matrix, Quaternion, Vector
 
@@ -65,8 +61,8 @@ def graphs(roots, animation, basis):
             while obj.parent: count+=1;obj=obj.parent
             return count
         ordered = sorted(objects, key=lambda o: (depth(o), o.name_full))
-        # Public paths mirror the author's names. They are also used when
-        # compiling AnimationClip bindings, so no post-export renaming occurs.
+        # Public paths mirror the author's names and are stable in the
+        # hierarchy declaration and compressed transform-track bindings.
         paths = {}; nodes = []
         for obj in ordered:
             import re
@@ -100,7 +96,7 @@ def graphs(roots, animation, basis):
                 found = animation.bone_curves(obj, member)
                 if not found:
                     continue
-                saved = obj.matrix_basis.copy(); samples = [[],[],[]]
+                saved = obj.matrix_basis.copy(); samples = []
                 try:
                     for i in range(count):
                         obj.matrix_basis = saved
@@ -108,16 +104,17 @@ def graphs(roots, animation, basis):
                         for curve in found['Transform']:
                             getattr(obj,curve.data_path)[curve.array_index] = curve.evaluate(frame)
                         p,q,s = (basis.inverted() @ obj.matrix_parent_inverse @ obj.matrix_basis @ basis).decompose()
-                        values = (list(p),[q.x,q.y,q.z,q.w],list(s))
-                        if any(not math.isfinite(v) for value in values for v in value):
+                        q.normalize()
+                        values = [*p,q.x,q.y,q.z,q.w,*s]
+                        if any(not math.isfinite(v) for v in values):
                             raise ValueError('挂点动画含无效变换：' + obj.name)
-                        # Keep quaternions on one hemisphere for native interpolation.
-                        if samples[1] and sum(a*b for a,b in zip(samples[1][-1],values[1]))<0:
-                            values[1][:] = [-v for v in values[1]]
-                        for target,value in zip(samples,values): target.append(value)
+                        if min(s) <= 0:
+                            raise ValueError('挂点动画缩放必须为正：' + obj.name)
+                        if samples and sum(a*b for a,b in zip(samples[-1][3:7],values[3:7]))<0:
+                            values[3:7] = [-v for v in values[3:7]]
+                        samples.append(values)
                 finally: obj.matrix_basis = saved
-                for kind,values in zip(('Position','Rotation','Scale'),samples):
-                    tracks.append(dict(path=paths[obj],kind=kind,samples=values))
+                tracks.append(dict(path=paths[obj],samples=samples))
             if tracks:
                 graph['animations'].append(dict(id=animation.runtime_identity(c),_groupIdentity=group,label=c.label,key=c.hotkey,
                     duration=duration,speed=c.speed,speedVariable=c.speed_variable or None,
@@ -135,8 +132,8 @@ def assemble(roots, rows, animation, basis):
             row.update(authorHierarchy=graph, mountNode=node)
 
 
-def compile_clips(roots, rows, include_hotkeys=True):
-    built = {};assets_used=set()
+def collect_animation_tracks(roots, rows, include_hotkeys=True):
+    built = {}
     for root,row in zip(roots,rows):
         graph = row.get('authorHierarchy')
         if not graph: continue
@@ -144,30 +141,10 @@ def compile_clips(roots, rows, include_hotkeys=True):
         for clip in graph['animations']:
             key = (graph['id'],clip['id'])
             if key not in built:
-                import re
-                stem = re.sub(r'[^A-Za-z0-9_.-]+','_',clip['label']).strip('_.-') or 'Animation'
-                base='assets/eff/animations/'+graph['id']+'_'+stem
-                asset,suffix=base+'.anim',2
-                while asset.casefold() in assets_used:
-                    asset=base+'_'+str(suffix)+'.anim';suffix+=1
-                assets_used.add(asset.casefold())
-                request = dict(format='EFF_NATIVE_ANIMATION',version=1,asset=asset,
-                    name=clip['label'],sampleRate=(clip['sample_count']-1)/clip['duration'],
-                    loop=clip['loop'],tracks=clip['tracks'])
-                from . import eiem_effect_publish
-                compiler = str(eiem_effect_publish.compiler_path(bpy.path.abspath(root.eff_effect.compiler) if root.eff_effect.compiler else ''))
-                if not Path(compiler).is_file(): raise ValueError('挂点动画需要配套 AnimeStudio 构建工具')
-                with tempfile.TemporaryDirectory(prefix='eff-mount-animation-') as temporary:
-                    source=Path(temporary)/'request.json';target=Path(temporary)/'clip.ab'
-                    source.write_text(json.dumps(request),encoding='utf-8')
-                    completed=subprocess.run([compiler,'--build-eff-animation',str(source),str(target)],
-                        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),timeout=120,capture_output=True)
-                    if completed.returncode or not target.is_file():
-                        error=Path(str(target)+'.error.txt')
-                        raise ValueError('挂点原生动画构建失败：'+(error.read_text('utf-8') if error.exists() else completed.stderr.decode(errors='replace')))
-                    built[key] = dict(clip,key=clip['key'] if include_hotkeys else '',hierarchy=graph['id'],asset=asset,data=target.read_bytes())
+                built[key] = dict(clip, key=clip['key'] if include_hotkeys else '',
+                                  hierarchy=graph['id'])
             output.append(built[key])
-        row['_mount_native'] = output
+        row['_mount_tracks'] = output
 
 
 def restore(root, row, cache, collection, basis, group_ids=None):
@@ -187,15 +164,28 @@ def restore(root, row, cache, collection, basis, group_ids=None):
         if group_ids is None:
             group_ids=animation.import_group_ids(collection,[c['id'] for c in graph.get('animations',())])
         for clip in graph.get('animations',()):
-            targets=sorted({t['path'] for t in clip['tracks']})
+            transforms=clip.get('transforms')
+            if transforms is None:
+                # Older author snapshots stored three independent channels.
+                legacy=clip.get('tracks',())
+                transforms=[]
+                for path in sorted({t['path'] for t in legacy}):
+                    channels={t['kind']:t['samples'] for t in legacy if t['path']==path}
+                    count=len(next(iter(channels.values())))
+                    transforms.append(dict(path=path,samples=[
+                        [*channels['Position'][i],*channels['Rotation'][i],*channels['Scale'][i]]
+                        for i in range(count)]))
+            targets=sorted({t['path'] for t in transforms})
             for path in targets:
                 obj=nodes[path];obj.rotation_mode='QUATERNION'
                 action=bpy.data.actions.new(clip['label']);obj.animation_data_create();obj.animation_data.action=action
-                # Reconstruct editable keys on Blender's timeline from exported samples.
-                tracks={t['kind']:t['samples'] for t in clip['tracks'] if t['path']==path}
-                count=len(next(iter(tracks.values())));fps=bpy.context.scene.render.fps/bpy.context.scene.render.fps_base
+                # Reconstruct editable keys on Blender's timeline from the
+                # shared compressed animation resource samples.
+                track=next(t for t in transforms if t['path']==path)
+                samples=track['samples'];count=len(samples)
+                fps=bpy.context.scene.render.fps/bpy.context.scene.render.fps_base
                 for i in range(count):
-                    p=tracks['Position'][i];q=tracks['Rotation'][i];s=tracks['Scale'][i]
+                    sample=samples[i];p=sample[:3];q=sample[3:7];s=sample[7:]
                     obj.matrix_basis=basis@Matrix.LocRotScale(Vector(p),Quaternion((q[3],*q[:3])),Vector(s))@basis.inverted()
                     for prop in ('location','rotation_quaternion','scale'):
                         obj.keyframe_insert(prop,frame=1+clip['duration']*fps*i/(count-1),group='Transform')

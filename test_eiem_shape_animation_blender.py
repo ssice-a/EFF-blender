@@ -125,7 +125,8 @@ from types import SimpleNamespace
 module.EFF_PT_shape_animation.draw(SimpleNamespace(layout=layout),bpy.context)
 assert len([o for o in layout.operators if o[0]=='eiem.animation_group_select'])==2
 assert len(module.action_channels(second_id))==3
-assert not any(o[0] in {'eiem.animation_material_import','eiem.animation_members','eiem.shape_animation','eiem.animation_preview'} for o in layout.operators)
+assert not any(o[0] in {'eiem.animation_material_import','eiem.animation_members','eiem.shape_animation'} for o in layout.operators)
+assert any(o[0]=='eiem.animation_preview' for o in layout.operators)
 assert any(o[0]=='eiem.animation' and o[2].operation=='ADD' for o in layout.operators)
 assert bpy.ops.eiem.animation_group_select(identity=first_id)=={'FINISHED'}
 assert module.active_clip(bpy.context).identity==first_id

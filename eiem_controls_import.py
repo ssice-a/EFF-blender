@@ -311,18 +311,15 @@ def restore_format3_controls(state, meshes, skeletons, skeleton_payloads,
     _restore_shape_animations(state, meshes, shape_bindings, fps)
     _restore_material_animations(state, materials, fps)
 
+    from . import eiem_vmd_face
     for clip in state["animations"].values():
-        for track in clip["boneTracks"]:
+        for track in (*clip["boneTracks"], *clip.get("faceTracks", ())):
             skeleton_id = track["skeleton"]
             section = "Skeleton" + skeleton_id
             rig = skeletons.get(section)
             payload = skeleton_payloads.get(section)
             if rig is None or payload is None:
                 raise ValueError("Animation references a missing imported Skeleton: " + skeleton_id)
-            bone = next((item for item in rig.data.bones
-                         if item.get("eiem_path", item.name) == track["path"]), None)
-            if bone is None:
-                raise ValueError("Animation references a missing imported bone: " + track["path"])
             samples = track["samples"]
             settings = _settings(clip, len(samples), fps)
             group = next((item for item in rig.eiem_bone_animations
@@ -331,6 +328,7 @@ def restore_format3_controls(state, meshes, skeletons, skeleton_payloads,
                 group = rig.eiem_bone_animations.add()
                 for key, value in settings.items():
                     setattr(group, key, value)
+                group.game_clock = clip.get('clock') == 'game'
                 action = bpy.data.actions.new("EFF_" + clip["label"] + "_Bones")
                 curves, slot_handle = _action_curves(action, "OBJECT", rig.name)
                 group.action = action
@@ -340,12 +338,21 @@ def restore_format3_controls(state, meshes, skeletons, skeleton_payloads,
                     rig.animation_data.action_slot = next(
                         slot for slot in action.slots if slot.handle == slot_handle)
                 rig.eiem_bone_animation_index = len(rig.eiem_bone_animations) - 1
-            entry = group.channels.add()
-            entry.name = bone.name
-            entry.enabled = True
             curves = _existing_action_curves(group.action, group.slot_handle, "OBJECT")
-            _write_bone_track(curves, rig, payload, track, samples,
-                              settings["start"], settings["end"], basis)
+            if 'control' in track:
+                name = track['control']
+                eiem_vmd_face.ensure_property(rig, name)
+                _write_curve(curves, eiem_vmd_face.control_path(name), 0, samples, settings['start'], settings['end'])
+            else:
+                bone = next((item for item in rig.data.bones
+                             if item.get("eiem_path", item.name) == track["path"]), None)
+                if bone is None:
+                    raise ValueError("Animation references a missing imported bone: " + track["path"])
+                name = bone.name
+                _write_bone_track(curves, rig, payload, track, samples, settings["start"], settings["end"], basis)
+            entry = group.channels.add()
+            entry.name = name
+            entry.enabled = True
 
 
 def _write_bone_track(curves, rig, payload, track, samples, start, end, basis):

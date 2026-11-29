@@ -239,10 +239,12 @@ if __package__:
     from . import eiem_effect_editor as effect_editor
     from . import eiem_blender_controls as controls
     from . import eiem_shape_animation as shape_animation
+    from . import eiem_animation_mod
     from . import eiem_material_animation as material_animation
     from . import eiem_bone_animation as bone_animation
     from . import eiem_animation as animation_io
 else:
+    import eiem_animation_mod
     _release_spec = importlib.util.spec_from_file_location(
         "eiem_release", Path(__file__).with_name("eiem_release.py"))
     release_check = importlib.util.module_from_spec(_release_spec)
@@ -1267,7 +1269,9 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
     if not is_source_package and parser.get("Mod", "controls", fallback="") == "ini":
         modules, _ = native_export.pack_modules()
         control_state = modules["author_format3"].read_controls_ini(root, parser,
-            shared_resources.native_tool_file('eff_author_assets.dll') if any(s.startswith(('Parameter','Action','Event','Binding','UI')) for s in parser.sections()) else None)
+            shared_resources.native_tool_file('eff_author_assets.dll') if any(
+                s.startswith(('Parameter','Action','Event','Binding','UI')) or
+                parser[s].get('type') == 'animation-samples' for s in parser.sections()) else None)
         control_state["key_switch_enabled"] = parser.getboolean(
             "Mod", "key_switch_enabled", fallback=True)
     effect_attachments = []
@@ -1533,6 +1537,7 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
         obj["eiem_original_material_sections_json"] = json.dumps({"0": material_section})
         obj["eiem_format3_import"] = True
         obj.eiem_afterimage = parser.getboolean(section, "afterimage", fallback=True)
+        obj.eiem_material_scope = values.get("material_scope", "visible")
     if control_state is not None:
         controls_import.restore_format3_controls(
             control_state, meshes, skeletons, skeleton_payloads, materials,
@@ -1650,13 +1655,29 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
             eiem_effect_author_resources.overlay_resources(workspace, root, parser)
             attachment = format_io.format3_effect_attachment(section, values, attachment)
             if control_state and values.get('hierarchy'):
-                graph=dict(control_state['hierarchies'][values['hierarchy']])
-                graph['animations']=(attachment.get('authorHierarchy') or {}).get('animations',[])
-                for clip in graph['animations']:
+                hierarchy=values['hierarchy']
+                graph=dict(control_state['hierarchies'][hierarchy])
+                authored=(attachment.get('authorHierarchy') or {}).get('animations',[])
+                graph['animations']=[]
+                for clip_id,live in control_state['animations'].items():
+                    transforms=[dict(path=track['path'],samples=track['samples'])
+                                for track in live.get('transformTracks',())
+                                if track['hierarchy']==hierarchy]
+                    if transforms:
+                        graph['animations'].append(dict(id=clip_id,label=live['label'],
+                            key=live.get('key',''),duration=live['duration'],
+                            speed=live['speed'],speedVariable=live['speedVariable'],
+                            loop=live['loop'],autoplay=live['autoplay'],
+                            sample_rate=live['sampleRate'],transforms=transforms))
+                restored_ids={clip['id'] for clip in graph['animations']}
+                for clip in authored:
+                    if clip['id'] in restored_ids:
+                        continue
                     live=control_state['animations'].get(clip['id'])
                     if live:
                         for field in ('label','duration','speed','speedVariable','loop','autoplay','key'):clip[field]=live[field]
                         clip['sample_rate']=live['sampleRate']
+                    graph['animations'].append(clip)
                 attachment['authorHierarchy']=graph;attachment['mountNode']=values['node']
             # Keep the source attachment identity when it is not already in
             # this Blender scene. It makes an export/import cycle content
@@ -1822,12 +1843,7 @@ def export_corner_map(mesh, channels, include_loose=True):
     return source_vertices, source_loops, loop_vertices
 
 
-def mesh_export_uv_channels(mesh):
-    """Read mapped, possibly sparse UV channels without collapsing corners."""
-    dimensions = parse_json_property(mesh, AUTHOR_UV_DIMENSIONS, [])
-    if not dimensions:
-        # Compatibility for .blend files authored before the mapping metadata.
-        dimensions = parse_json_property(mesh, "eiem_uv_dimensions_json", [])
+def mapped_export_uv_layers(mesh):
     slots = {}
     for record in _uv_slot_records(mesh):
         try:
@@ -1838,7 +1854,6 @@ def mesh_export_uv_channels(mesh):
         re.fullmatch(r"UV\d+", str(layer.name), re.IGNORECASE)
         for layer in mesh.uv_layers
     )
-    output = []
     for channel in range(8):
         record = slots.get(channel, {})
         layer = mesh.uv_layers.get(str(record.get("layer", "")))
@@ -1848,6 +1863,16 @@ def mesh_export_uv_channels(mesh):
             layer = mesh.uv_layers.get("UV%d" % channel)
         if layer is None and not slots and not named_slots and channel < len(mesh.uv_layers):
             layer = mesh.uv_layers[channel]
+        yield record, layer
+
+
+def mesh_export_uv_channels(mesh):
+    """Read mapped, possibly sparse UV channels without collapsing corners."""
+    dimensions = parse_json_property(mesh, AUTHOR_UV_DIMENSIONS, [])
+    if not dimensions:
+        dimensions = parse_json_property(mesh, "eiem_uv_dimensions_json", [])
+    output = []
+    for channel, (record, layer) in enumerate(mapped_export_uv_layers(mesh)):
         if layer is None:
             output.append(None)
             continue
@@ -1938,7 +1963,7 @@ def _orthogonalize_missing_tangents(mesh_name, generated, normals):
     return frames
 
 
-def _recover_zero_uv_tangents(mesh, generated, normals, missing):
+def _recover_zero_uv_tangents(mesh, generated, normals, missing, uv_name="UV0"):
     """Recover MikkTSpace zero frames from actual float64 UV derivatives.
 
     Very thin but nonzero triangles can produce a zero Mikk frame at one
@@ -1954,7 +1979,7 @@ def _recover_zero_uv_tangents(mesh, generated, normals, missing):
     pending = set(map(int, candidates[invalid]))
     if not pending:
         return generated
-    uv = mesh.uv_layers['UV0'].data
+    uv = mesh.uv_layers[uv_name].data
     normals = np.asarray(normals, dtype=np.float64)
     handedness = -1 if is_unity_left_handed(
         mesh.get('eiem_coordinate_space', 'unity-y-up-left-handed')) else 1
@@ -2069,7 +2094,8 @@ def mesh_export_tangents(mesh, source_normals, normal_corners, preserve_normals)
         missing = range(len(loop_vertices))
     if not missing:
         return points, []
-    if mesh.uv_layers.get("UV0") is None:
+    _, uv0 = next(mapped_export_uv_layers(mesh))
+    if uv0 is None:
         if points:
             raise ValueError("%s has missing tangent frames but no UV0 to generate them" % mesh.name)
         # UV-less/untextured geometry is legal. Do not fabricate UV0 or a
@@ -2125,7 +2151,7 @@ def mesh_export_tangents(mesh, source_normals, normal_corners, preserve_normals)
             if any(index is None for index in source_loop_indices):
                 raise ValueError("%s tangent corner provenance is incomplete" % mesh.name)
             work.update()
-        work.calc_tangents(uvmap="UV0")
+        work.calc_tangents(uvmap=uv0.name)
         # Reading the whole tangent stream through RNA once is substantially
         # faster than crossing the Python/RNA boundary for every loop on a
         # large clothing Mesh.  Keep the same source-loop mapping used by the
@@ -2148,7 +2174,7 @@ def mesh_export_tangents(mesh, source_normals, normal_corners, preserve_normals)
             bpy.data.meshes.remove(work)
     normal_values = (np.asarray(source_normals)[loop_vertices]
                      if preserve_normals else normal_corners)
-    generated = _recover_zero_uv_tangents(mesh, generated, normal_values, missing)
+    generated = _recover_zero_uv_tangents(mesh, generated, normal_values, missing, uv0.name)
     # The no-authored-tangent path is by far the common case for newly edited
     # geometry.  Avoid allocating a mathutils.Vector and calling a helper for
     # every corner; the scalar form produces the same orthogonalized frame and
@@ -2454,7 +2480,7 @@ def explicit_skeleton_bone_index_paths(armature, paths, context=None):
     return result
 
 
-def export_skin_binding(obj, armature, source_vertices, skin_cache=None):
+def export_skin_binding(obj, armature, source_vertices, skin_cache=None, *, independent=False):
     """Export only the palette slots used by positive vertex weights."""
     if not armature:
         # A static consumer can reuse a source Mesh carrying unused skin
@@ -2465,7 +2491,7 @@ def export_skin_binding(obj, armature, source_vertices, skin_cache=None):
                          (obj.name, obj.get('eiem_skeleton', '')))
     original = source_skin_binding(obj, armature)
     hashes = [int(x) for x in parse_json_property(obj, "eiem_bone_hashes_json", [])]
-    if not original or len(hashes) != len(original):
+    if (not original and not independent) or len(hashes) != len(original):
         raise ValueError("%s 缺少完整的原骨骼绑定信息" % obj.name)
     context = _skin_export_context(armature, skin_cache)
     by_path = context['by_path']
@@ -2497,7 +2523,19 @@ def export_skin_binding(obj, armature, source_vertices, skin_cache=None):
     additions = sorted({path for index in used_groups
                          if (path := group_path(index)) is not None} - original.keys())
     matrices = dict(original)
-    if additions:
+    if additions and independent and not original:
+        # A Blender-authored mesh has no native palette. Build inverse binds
+        # in armature-local rest space while leaving its mesh vertices local.
+        basis = unity_transform_matrix_to_blender_basis()
+        inverse = basis.inverted()
+        mesh_to_rig = armature.matrix_world.inverted() @ obj.matrix_world
+        mesh_basis = Matrix.Diagonal((-1, 1, 1, 1))
+        for path in additions:
+            matrix = inverse @ by_path[path].matrix_local.inverted() @ mesh_to_rig @ mesh_basis
+            matrices[path] = [matrix[row][col] for col in range(4) for row in range(4)]
+        paths.extend(additions)
+        hashes.extend(zlib.crc32(path.encode("utf-8")) & 0xffffffff for path in additions)
+    elif additions:
         def matrix(values):
             return Matrix([values[row::4] for row in range(4)])
         def flat(value):
@@ -2566,6 +2604,9 @@ def export_skin_binding(obj, armature, source_vertices, skin_cache=None):
         for group_index, weight in weighted_vertices[vertex.index]:
             influence_slot = group_slots.get(group_index)
             if influence_slot is None:
+                if independent and not original:
+                    # Blender itself ignores groups with no corresponding bone.
+                    continue
                 group_name = (group_names[group_index]
                               if 0 <= group_index < len(group_names)
                               else "<invalid>")
@@ -2610,6 +2651,10 @@ def export_skin_binding(obj, armature, source_vertices, skin_cache=None):
                            for weight, index in zip(weights, indices))))
     paths = [paths[index] for index in used_slots]
     hashes = [hashes[index] for index in used_slots]
+    if independent:
+        return (exported_skin, [matrices[p] for p in paths], hashes, paths,
+                explicit_skeleton_bone_index_paths(armature, paths, context),
+                [("", "", 0)] * len(paths), [[] for _ in paths])
     if 'candidates' not in context:
         context['candidates'] = shared_bone_source_candidates(armature)
     catalog = context['candidates']
@@ -2639,7 +2684,7 @@ def export_skin_binding(obj, armature, source_vertices, skin_cache=None):
             source_candidates)
 
 
-def write_mesh(path, obj, return_snapshot=False, skin_cache=None):
+def write_mesh(path, obj, return_snapshot=False, skin_cache=None, *, independent=False):
     mesh = obj.data
     mesh.calc_loop_triangles()
     coordinate = mesh.get("eiem_coordinate_space", "unity-y-up-left-handed")
@@ -2744,7 +2789,7 @@ def write_mesh(path, obj, return_snapshot=False, skin_cache=None):
                      if modifier.type == "ARMATURE" and modifier.object), None)
     (skin, bindposes, bone_hashes, bone_paths, bone_index_paths,
      bone_sources, bone_source_candidates) = export_skin_binding(
-        obj, armature, source_vertices, skin_cache)
+        obj, armature, source_vertices, skin_cache, independent=independent)
     blend_vertices, blend_frames, blend_channels, blend_weights, additional = export_blend_shapes(obj, to_source, source_vertices)
 
     if return_snapshot:
@@ -3330,7 +3375,7 @@ def unique_export_section(requested, used, prefix):
 
 def export_package(root, mesh_objects=None, armatures=None, physics_objects=None,
                    lod_levels=None, include_switches=True,
-                   source_baseline='', effect_roots=None):
+                   source_baseline='', effect_roots=None, animation_mod=None):
     """Publish one complete Format 3 author directory."""
     if mesh_objects is None:
         mesh_objects, selected_armatures, selected_effects, selected_physics = selected_export_resources()
@@ -3340,7 +3385,7 @@ def export_package(root, mesh_objects=None, armatures=None, physics_objects=None
             armatures = selected_armatures
         if physics_objects is None:
             physics_objects = selected_physics
-    if not mesh_objects:
+    if not mesh_objects and animation_mod is None:
         if physics_objects:
             raise ValueError('Format 3 Physics 导出需要至少一个 EFF Mesh。')
         if not effect_roots:
@@ -3369,7 +3414,7 @@ def export_package(root, mesh_objects=None, armatures=None, physics_objects=None
             armatures=list(armatures or []), physics_objects=list(physics_objects or []),
             lod_levels=lod_levels,
             include_switches=include_switches, source_baseline=source_baseline,
-            effect_roots=effect_roots)
+            effect_roots=effect_roots, animation_mod=animation_mod)
         costs=result.get('exportCostsMs',{})
         detail=result.get('exportDetailMs',{})
         print('[EFF] Format 3 冷导出：总计 %.2fs / Blender 作者阶段 %.2fs / Format 3 生成与校验 %.2fs / 发布 %.2fs；网格缓存 %d 命中 / %d 重建'%(
@@ -3770,6 +3815,7 @@ class EFF_PT_mesh_properties(bpy.types.Panel):
         mesh = obj.data
         layout.operator('eiem.remove_empty_vertex_groups', icon='BRUSH_DATA')
         layout.prop(obj, "eiem_afterimage")
+        layout.prop(obj, "eiem_material_scope")
         if not mesh.get("eiem_section"):
             layout.label(text="Mesh 数据块缺少来源绑定", icon="ERROR")
             layout.operator("eiem.mesh_restore_source", icon="FILE_REFRESH")
@@ -4755,6 +4801,10 @@ class EFF_OT_export(ExportHelper, bpy.types.Operator):
     dirs: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
     scope_message: StringProperty(options={"HIDDEN"})
     package_directory: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    animation_selection: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    animation_rate: IntProperty(name='游戏导出采样率', default=15, min=1, max=240)
+    visibility_key: StringProperty(name='追加模型显隐键（可选）', default='',
+        description='追加模型随动画播放显示。可选按键用于在播放时额外控制显隐')
     include_switches: BoolProperty(
         name='导出按键切换', default=True,
         description="导出款式切换及快捷键；取消后只导出默认款式，保留形态键与滑块控制")
@@ -4781,19 +4831,26 @@ class EFF_OT_export(ExportHelper, bpy.types.Operator):
         if not context.scene.eiem_export_mod_name.strip():
             context.scene.eiem_export_mod_name = default_export_mod_name(context)
         try:
-            meshes, _, effects, physics = selected_export_resources(context)
-            levels = self._lod_levels(meshes)
-            self.scope_message = "所选 %d 个网格 / %d 个物理组" % (len(meshes), len(physics))
-            self.scope_message += " / LOD: " + (
-                ",".join(str(level) for level in levels) or "无")
-            self.scope_message += ' / %d 个特效'%len(effects)
-            scoped=sum(len(s.emitters) for s in effects if s.emitters is not None)
-            if scoped:self.scope_message += '（指定 %d 个发射器及其依赖）'%scoped
+            scope = eiem_animation_mod.selection(context, sys.modules[__name__])
+            self.animation_selection = scope is not None
+            if scope:
+                target, meshes, _ = scope
+                self.scope_message = '%s · %d 个追加网格' % (target.find_armature().name, len(meshes))
+            else:
+                meshes, _, effects, physics = selected_export_resources(context)
+                levels = self._lod_levels(meshes)
+                self.scope_message = "所选 %d 个网格 / %d 个物理组" % (len(meshes), len(physics))
+                self.scope_message += " / LOD: " + (
+                    ",".join(str(level) for level in levels) or "无")
+                self.scope_message += ' / %d 个特效'%len(effects)
+                scoped=sum(len(s.emitters) for s in effects if s.emitters is not None)
+                if scoped:self.scope_message += '（指定 %d 个发射器及其依赖）'%scoped
         except ValueError as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
         previous=getattr(context.scene,'eiem_export_last_directory','')
-        if previous and not self.filepath:self.filepath=previous
+        if previous and not self.filepath:
+            self.filepath = str(Path(previous).parent) + os.sep if self.animation_selection else previous
         self.check(context)
         return ExportHelper.invoke(self, context, event)
 
@@ -4818,18 +4875,35 @@ class EFF_OT_export(ExportHelper, bpy.types.Operator):
         name_row.prop(context.scene, "eiem_export_mod_name", text='Mod 文件夹名')
         self.layout.label(text='导出到所选目录' if existing else '名称留空时自动生成')
         self.layout.prop(context.scene, "eiem_source_baseline", text='原生来源目录')
+        if self.animation_selection:
+            self.layout.prop(self, 'animation_rate')
+            self.layout.prop(self, 'visibility_key')
         self.layout.prop(self, "include_switches")
         draw_lod_options(self.layout, self)
 
     def execute(self, context):
         try:
-            meshes, rigs, effects, physics = selected_export_resources(context)
+            animation_mod = None
+            scope = eiem_animation_mod.selection(context, sys.modules[__name__])
+            if scope:
+                target, meshes, source_meshes = scope
+                rigs, effects, physics = [], [], []
+                key = self.visibility_key.strip()
+                action = target.find_armature().animation_data
+                label = action.action.name if action and action.action else target.find_armature().name
+                animation_mod = eiem_animation_mod.Export(
+                    target, label, self.animation_rate, validate_switch_key(key) if key else '',
+                    additive=bool(meshes), source_meshes=source_meshes)
+                if shape_animation.EFF_OT_animation_preview._saved:
+                    raise ValueError('请停止 EFF 动画预览后导出')
+            else:
+                meshes, rigs, effects, physics = selected_export_resources(context)
             destination=(Path(self.package_directory).resolve() if self.package_directory else
                 mod_export_directory(self.directory or os.path.dirname(self.filepath),
                     self.filepath,context.scene.eiem_export_mod_name,
                     selected_names=self._selected_names()))
             self._destination=str(destination)
-            levels = self._lod_levels(meshes)
+            levels = self._lod_levels([animation_mod.target] if animation_mod else meshes)
             stats = export_package(
                 destination,
                 mesh_objects=meshes,
@@ -4837,7 +4911,7 @@ class EFF_OT_export(ExportHelper, bpy.types.Operator):
                 physics_objects=physics,
                 lod_levels=levels, include_switches=self.include_switches,
                 source_baseline=context.scene.eiem_source_baseline,
-                effect_roots=effects)
+                effect_roots=effects, animation_mod=animation_mod)
             self._finish(context,stats)
             return {'FINISHED'}
         except Exception as error:
@@ -4862,11 +4936,6 @@ class EFF_OT_export_update(bpy.types.Operator):
 
     def execute(self,context):
         destination=Path(bpy.path.abspath(context.scene.eiem_export_last_directory)).resolve()
-        try:
-            selected_export_resources(context)
-        except ValueError as error:
-            self.report({'ERROR'},str(error))
-            return {'CANCELLED'}
         result=bpy.ops.eiem.export_package('EXEC_DEFAULT',directory=str(destination.parent),
             filepath=str(destination),package_directory=str(destination))
         return result
@@ -5140,6 +5209,7 @@ class EFF_OT_ignore_update_release(bpy.types.Operator):
 def menu_import(self, context):
     self.layout.operator(EFF_OT_import.bl_idname, text="EFF 来源包 / Format 3 Mod")
     self.layout.operator(EFF_OT_import_animation.bl_idname, text='EFF 动画（选中骨架）')
+    self.layout.operator('eiem.import_vmd', text='VMD 动画（EFF 游戏骨架）')
 
 
 def menu_export(self, context):
@@ -5210,6 +5280,11 @@ def register():
     bpy.types.Object.eiem_afterimage = BoolProperty(
         name="参与残影", default=True,
         description="允许游戏在技能残影中捕获此网格")
+    bpy.types.Object.eiem_material_scope = EnumProperty(
+        name="材质覆盖范围", default="visible",
+        items=(("visible", "可见渲染", "专用投影 Renderer 继承原始材质"),
+               ("shadows", "专用投影", "只覆盖游戏 ShadowsOnly Renderer 的材质"),
+               ("all", "全部用途", "覆盖命中网格的所有 Renderer 材质")))
     bpy.types.Object.eiem_material_switches = CollectionProperty(type=EFF_PG_material_switch)
     bpy.types.Armature.eiem_bone_retargets = CollectionProperty(type=EFF_PG_bone_retarget)
     bpy.types.Collection.eiem_switch_state_index = IntProperty(
@@ -5250,6 +5325,7 @@ def unregister():
     del bpy.types.Scene.eiem_switch_active
     del bpy.types.Object.eiem_material_switches
     del bpy.types.Object.eiem_afterimage
+    del bpy.types.Object.eiem_material_scope
     del bpy.types.Armature.eiem_bone_retargets
     del bpy.types.Scene.eiem_export_mod_name
     del bpy.types.Scene.eiem_export_last_directory

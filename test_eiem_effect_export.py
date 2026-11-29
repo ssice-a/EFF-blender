@@ -293,6 +293,51 @@ class StandaloneEffectExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'hierarchy/node'):
             author_format3.read_controls_ini(self.staging,ini)
 
+    def test_author_mount_transform_uses_shared_animation_samples(self):
+        graph=dict(id='Orbit',nodes=[dict(path='Pivot',label='刀光挂点',position=[0,0,0],
+            rotation=[0,0,0,1],scale=[1,1,1])])
+        samples=[[0,0,0,0,0,0,1,1,1,1],[1,2,3,0,0,0,1,1,1,1]]
+        clip=dict(id='Spin',hierarchy='Orbit',label='旋转',key='NUMPAD5',duration=1.,speed=1.,
+            loop=True,autoplay=True,sample_count=2,sample_rate=1,
+            tracks=[dict(path='Pivot',samples=samples)])
+        effect=self.effect('AnimatedMount')
+        effect.update(authorHierarchy=graph,mountNode='Pivot',_mount_tracks=[clip])
+        manifest=eiem_effect_export.write_effect_directory(self.staging,'UnifiedMount',[effect],
+            author_format3,lambda _:None,eiem_format)
+        ini=author_format3.configparser.ConfigParser(interpolation=None);ini.optionxform=str
+        ini.read(self.staging/'mod.ini',encoding='utf-8')
+        state=author_format3.read_controls_ini(self.staging,ini)
+        self.assertEqual(state['animations']['Spin']['transformTracks'],[
+            dict(hierarchy='Orbit',path='Pivot',samples=samples)])
+        self.assertEqual(state['animations']['Spin']['boneTracks'],[])
+        self.assertFalse(any(name.endswith('.ab') for name in manifest['_files']))
+        self.assertEqual(sum(ini[s].get('type')=='animation-samples' for s in ini),1)
+
+    def test_author_mount_transform_acl_roundtrip(self):
+        library = Path(__file__).resolve().parents[2] / 'bin/author-assets/eff_author_assets_format3.dll'
+        if not library.is_file():
+            self.skipTest('local ACL author library not built')
+        graph = dict(id='Orbit', nodes=[dict(path='Pivot', label='Pivot', position=[0,0,0],
+            rotation=[0,0,0,1], scale=[1,1,1])])
+        samples = [[0,0,0,0,0,0,1,1,1,1], [1,2,3,0,0,0,1,1,1,1]]
+        clip = dict(id='Spin', hierarchy='Orbit', label='Spin', key='', duration=1., speed=1.,
+            loop=True, autoplay=True, sample_count=2, sample_rate=1,
+            tracks=[dict(path='Pivot', samples=samples)])
+        effect = self.effect('AnimatedMount')
+        effect.update(authorHierarchy=graph, mountNode='Pivot', _mount_tracks=[clip])
+        eiem_effect_export.write_effect_directory(self.staging, 'UnifiedMount', [effect],
+            author_format3, lambda _:None, eiem_format, library)
+        ini = author_format3.configparser.ConfigParser(interpolation=None); ini.optionxform = str
+        ini.read(self.staging / 'mod.ini', encoding='utf-8')
+        sample_resource = ini['AnimationSpin']['samples']
+        data = (self.staging / ini[sample_resource]['path']).read_bytes()
+        self.assertIn(b'EFF_ANIMATION_ACL/1', data[:64])
+        state = author_format3.read_controls_ini(self.staging, ini, native_library=library)
+        actual = state['animations']['Spin']['transformTracks'][0]['samples']
+        for expected_row, actual_row in zip(samples, actual):
+            for expected, value in zip(expected_row, actual_row):
+                self.assertAlmostEqual(expected, value, places=3)
+
     def test_invalid_mount_hierarchy_cannot_be_exported(self):
         graph=dict(id='Orbit',nodes=[dict(path='../Bad',label='Bad',position=[0,0,0],
             rotation=[0,0,0,1],scale=[1,1,1])])

@@ -520,6 +520,39 @@ class Format3PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Part afterimage setting"):
             read_format3_directory(output)
 
+    def test_part_material_scope_round_trips_source_slot_identity(self):
+        output = self.root / "material-scope"
+        output.mkdir()
+        mesh_path = "assets/game/body.mesh"
+        material_path = "assets/game/body.mat"
+        part = dict(partId="Body", object="Body", vertices=3, indices=3,
+                    bonePaths=[], shapeNames=[], authorData=b"editable mesh",
+                    material="MaterialBody", materialScope="visible",
+                    materialBindings=[(mesh_path, "Body", material_path, "Original")])
+        rules = [dict(hidden=False, parts=["Body"], targets=[
+            dict(level=0, sourcePath=mesh_path, sourceAsset="Body")])]
+        materials = {"MaterialBody": dict(id="MaterialBody", textureEdits=[],
+                    sourcePath=material_path, sourceAsset="Donor",
+                    authorData=b"format=EFFMAT\nversion=1\noverrides=true\n"
+                               b"source=assets/game/body.mat\nname=Donor\n")}
+        written = author_format3.write_format3_directory(output, "ScopedMaterial", [part],
+                                                         materials, [], rules, [], [], [])
+        mesh = output / "meshes" / "Body.effres"
+        mesh.parent.mkdir(parents=True, exist_ok=True)
+        mesh.write_bytes(author_format3.encode_resource_file(1, b"mesh metadata", b"mesh"))
+        read_format3_directory(output)
+        ini = written["_ini"]
+        self.assertEqual(ini["PartBody"]["material_scope"], "visible")
+        self.assertEqual(ini["PartBody"]["material_binding.0.mesh.path"], mesh_path)
+        self.assertEqual(ini["PartBody"]["material_binding.0.material.path"], material_path)
+        self.assertEqual(ini["PartBody"]["material_binding.0.material.asset"], "Original")
+        path = output / "mod.ini"
+        original = path.read_text(encoding="utf-8")
+        path.write_text(original.replace("material_scope=visible", "material_scope=all"),
+                        encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "scope cannot restrict"):
+            read_format3_directory(output)
+
     def test_effect_attachment_uses_declared_format3_part_id(self):
         source_part = "PartS_actor_wulfa_cloth_01_lod0_1.___8c6702d24e8fe635"
         runtime_part = "Part" + source_part

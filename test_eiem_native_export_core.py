@@ -137,6 +137,27 @@ class NativeExportCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '作者材质槽编号无效'):
             exporter.inherited_source_material_slot(-1)
 
+    def test_material_scope_uses_target_mesh_and_original_renderer_slot(self):
+        path = 'assets/mesh/cloth.mesh'
+        visible = dict(identity='visible', type='Material', name='Visible',
+                       logicalPath='assets/materials/visible.mat')
+        shadow = dict(identity='shadow', type='Material', name='Shadow',
+                      logicalPath='assets/materials/shadow.mat')
+        source = source_stub(dict(identity='mesh'), [visible, shadow])
+        source.tree = lambda row: SimpleNamespace(
+            data={'m_CastShadows': SimpleNamespace(data=row['native'])})
+
+        def renderer(mode, identity, slot):
+            return dict(native=mode, materials=[dict(
+                slot=slot, pointer=dict(resolved=True, identity=identity))])
+
+        uses = {'mesh': [renderer(0, 'visible', 0), renderer(3, 'shadow', 2)]}
+        targets = [(path, 'Cloth')]
+        self.assertEqual(exporter.material_slot_bindings(source, uses, targets, 0, 'visible'),
+                         [(path, 'Cloth', visible['logicalPath'], 'Visible')])
+        self.assertEqual(exporter.material_slot_bindings(source, uses, targets, 0, 'shadows'),
+                         [(path, 'Cloth', shadow['logicalPath'], 'Shadow')])
+
     def test_imported_part_identity_survives_rename_and_extra_slots(self):
         self.assertEqual(exporter.mesh_part_id('Renamed', 0, 1, 'PartOriginal'), 'MeshOriginal')
         self.assertEqual(exporter.mesh_part_id('Renamed', 0, 2, 'PartOriginal'), 'MeshOriginal')

@@ -872,10 +872,8 @@ def read_format3_effect_author_resource(path, expected_id=None, expected_file=No
     return result
 
 
-def materialize_format3_effect_author_resource(path, expected_id, expected_file, cache_root):
+def materialize_effect_source(archive, cache_root):
     import stat
-    result = read_format3_effect_author_resource(path, expected_id, expected_file)
-    archive = result["_source_archive"]
     source = Path(cache_root).resolve() / hashlib.sha256(archive).hexdigest()
     with zipfile.ZipFile(io.BytesIO(archive)) as package:
         entries, names, total = [], set(), 0
@@ -905,28 +903,40 @@ def materialize_format3_effect_author_resource(path, expected_id, expected_file,
         except (OSError, ValueError, zipfile.BadZipFile):
             return False
     if not cache_valid():
-        import tempfile
-        source.parent.mkdir(parents=True, exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(prefix=source.name + ".tmp-", dir=source.parent))
-        try:
-            with zipfile.ZipFile(io.BytesIO(archive)) as package:
-                for info in entries:
-                    name = info.filename
-                    target = temporary.joinpath(*name.split("/"))
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(package.read(info))
-            if not (temporary / "effect.json").is_file() or not (temporary / "source/manifest.json").is_file():
-                raise ValueError("format-3 Effect source archive is incomplete")
-            source.parent.mkdir(parents=True, exist_ok=True)
-            if source.exists():
-                import shutil
-                shutil.rmtree(source)
-            temporary.replace(source)
-        except BaseException:
-            if temporary.exists():
-                import shutil
-                shutil.rmtree(temporary, ignore_errors=True)
-            raise
+        if __package__:
+            from .nativepack.author_source import source_read_lock
+        else:
+            from nativepack.author_source import source_read_lock
+        with source_read_lock(source):
+            if not cache_valid():
+                _extract_effect_source(package_bytes=archive, source=source, entries=entries)
+    return source
+
+
+def _extract_effect_source(package_bytes, source, entries):
+    import shutil
+    import tempfile
+    source.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=source.name + ".tmp-", dir=source.parent))
+    try:
+        with zipfile.ZipFile(io.BytesIO(package_bytes)) as package:
+            for info in entries:
+                target = temporary.joinpath(*info.filename.split("/"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(package.read(info))
+        if not (temporary / "effect.json").is_file() or not (temporary / "source/manifest.json").is_file():
+            raise ValueError("format-3 Effect source archive is incomplete")
+        if source.exists():
+            shutil.rmtree(source)
+        temporary.replace(source)
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary, ignore_errors=True)
+
+
+def materialize_format3_effect_author_resource(path, expected_id, expected_file, cache_root):
+    result = read_format3_effect_author_resource(path, expected_id, expected_file)
+    source = materialize_effect_source(result["_source_archive"], cache_root)
     workspace = result["workspace"]
     workspace["source"] = str(source)
     if "edit" in result:

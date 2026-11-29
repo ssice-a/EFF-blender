@@ -29,6 +29,7 @@ if __package__:
     from . import eiem_effect_publish as effect_publish
     from . import eiem_effect_clipboard as block_clipboard
     from . import eiem_effect_mount_targets as mount_targets
+    from . import eiem_effect_project_source as project_source
 else:
     import eiem_blender_controls as switch_controls
     import eiem_effect_document as document
@@ -43,6 +44,7 @@ else:
     import eiem_effect_publish as effect_publish
     import eiem_effect_clipboard as block_clipboard
     import eiem_effect_mount_targets as mount_targets
+    import eiem_effect_project_source as project_source
 _CACHE={}
 _BUILD_RUNNING=False
 _EXPORT_JOB=None
@@ -135,6 +137,7 @@ def export_selections(selected=(),meshes=(),addon=None):
 
 def export_payload(selection,snapshot=None):
     from . import eiem_effect_scope
+    ensure_project_source(selection.root,migrate=True)
     edit=synchronize(selection.root)
     return eiem_effect_scope.payload(edit,assets.export_document(selection.root,edit,snapshot),selection.emitters)
 def editor(root):
@@ -144,6 +147,13 @@ def editor(root):
 def store(root,edit):
     root['eff_effect_document']=document.dumps(edit.state)
     _CACHE[root.as_pointer()]=(root['eff_effect_document'],edit)
+
+def ensure_project_source(root, *, migrate=False):
+    edit=editor(root)
+    source=edit.state.get('source')
+    project_source.ensure(root,edit.state,migrate=migrate)
+    if edit.state.get('source')!=source:store(root,edit)
+
 def objects(root):return [root]+list(root.children_recursive)
 @lru_cache(maxsize=32768)
 def _field_key(identity,path):return 'fx_'+hashlib.sha256((identity+document.dumps(path)).encode()).hexdigest()[:24]
@@ -378,6 +388,10 @@ def import_source(context,source,preserve_source=False,effect_root=None):
                             effect_root=effect_root)
 
 def import_workspace(context,state,preserve_source=False,effect_id=None,effect_root=None):
+    text=None
+    if state.get('source'):
+        text=project_source.pack(state,state['source'])
+        project_source.restore(state,text)
     edit=document.Editor(state)
     from .eiem_effect_scene_material import migrate_origins
     migrate_origins(edit)
@@ -396,6 +410,7 @@ def import_workspace(context,state,preserve_source=False,effect_id=None,effect_r
         if collection not in obj.users_collection:collection.objects.link(obj)
         obj['eff_effect_node']=node['identity'];nodes[node['identity']]=obj
     root=nodes[state['catalog']['root']];root['eff_effect_document']=document.dumps(state)
+    if text:root[project_source.SOURCE_KEY]=text
     # A Format 3 import can keep its validated attachment identity. Source
     # imports still get a fresh ID unless the caller supplies one explicitly.
     root['eff_effect_id']=str(effect_id or uuid.uuid4().hex)
@@ -403,8 +418,6 @@ def import_workspace(context,state,preserve_source=False,effect_id=None,effect_r
         root.eff_effect.source_animation=True
         clips=preview.playback.clip_items(root,edit)
         if len(clips)==2:root.eff_effect.preview_clip=clips[1][0]
-    compiler=effect_publish.compiler_path(required=False)
-    if compiler and compiler.is_file():root.eff_effect.compiler=str(compiler)
     root['eff_effect_collection']=collection.name
     for node in state['catalog']['hierarchy']:
         obj=nodes[node['identity']]
@@ -634,6 +647,27 @@ class EFF_OT_effect_edit_import(bpy.types.Operator,ImportHelper):
             self.report({'INFO'},'已按来源摘要导入 EFF 特效编辑')
             return {'FINISHED'}
         except Exception as error:
+            self.report({'ERROR'},str(error));return {'CANCELLED'}
+
+class EFF_OT_effect_source_restore(bpy.types.Operator,ImportHelper):
+    bl_idname='eiem.effect_source_restore';bl_label='恢复旧特效来源…';bl_options={'UNDO'}
+    filter_glob:StringProperty(default='effect.json',options={'HIDDEN'})
+    root_name:StringProperty(options={'HIDDEN'})
+
+    def execute(self,context):
+        try:
+            root=bpy.data.objects.get(self.root_name)
+            document.require(root and 'eff_effect_document' in root,'特效根已不存在')
+            path=Path(self.filepath)
+            edit=editor(root)
+            text=project_source.pack(edit.state,path if path.is_dir() else path.parent)
+            project_source.restore(edit.state,text)
+            root[project_source.SOURCE_KEY]=text
+            store(root,edit)
+            root.eff_effect.status='原生来源已恢复，下次保存时写入工程'
+            preview.schedule_refresh(root)
+            return {'FINISHED'}
+        except (OSError,ValueError) as error:
             self.report({'ERROR'},str(error));return {'CANCELLED'}
 
 
@@ -1200,7 +1234,8 @@ class EFF_OT_effect_export(bpy.types.Operator,ExportHelper):
     bl_idname='eiem.effect_export';bl_label='导出特效编辑';filename_ext='.effedit.json'
     def execute(self,context):
         try:
-            root=active(context);edit=synchronize(root);store(root,edit);assets.write_document(root,edit,self.filepath);return {'FINISHED'}
+            root=active(context);ensure_project_source(root,migrate=True)
+            edit=synchronize(root);store(root,edit);assets.write_document(root,edit,self.filepath);return {'FINISHED'}
         except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
 class EFF_OT_effect_build(bpy.types.Operator,ExportHelper):
     bl_idname='eiem.effect_build';bl_label='构建特效资源';filename_ext='.efffxbuild'
@@ -1209,7 +1244,8 @@ class EFF_OT_effect_build(bpy.types.Operator,ExportHelper):
         global _BUILD_RUNNING,_EXPORT_JOB
         try:
             if _BUILD_RUNNING:raise ValueError('已有特效正在构建')
-            root=active(context);edit=synchronize(root);store(root,edit);compiler=effect_publish.compiler_path(bpy.path.abspath(root.eff_effect.compiler) if root.eff_effect.compiler else '')
+            root=active(context);ensure_project_source(root,migrate=True)
+            edit=synchronize(root);store(root,edit);compiler=effect_compiler(root)
             if not compiler.is_file():raise ValueError('请指定配套 AnimeStudio')
             self._job=tempfile.TemporaryDirectory(prefix='EFF-effect-build-');job=Path(self._job.name);assets.write_document(root,edit,job/'edits.json')
             self._log=(job/'build.log').open('w',encoding='utf-8')
@@ -1328,13 +1364,17 @@ def effect_codec():
     return modules['effect_native']
 
 def effect_cache():
-    return bpy.utils.user_resource('DATAFILES',path='eiem/effect-builds',create=True)
+    return str(Path(bpy.utils.user_resource('DATAFILES')) / 'eiem' / 'effect-local-builds')
+
+def effect_compiler(root):
+    explicit=bpy.path.abspath(root.eff_effect.compiler) if root.eff_effect.compiler else ''
+    return effect_publish.compiler_path(explicit if explicit and Path(explicit).is_file() else '')
 
 def build_request(root,payload=None):
-    if payload is None:payload=assets.export_document(root,synchronize(root))
+    if payload is None:payload=export_payload(EffectSelection(root,None))
     from . import eiem_effect_author_resources
     compiled,resources=eiem_effect_author_resources.externalize(synchronize(root),payload)
-    compiler=effect_publish.compiler_path(bpy.path.abspath(root.eff_effect.compiler) if root.eff_effect.compiler else '')
+    compiler=effect_compiler(root)
     return effect_publish.Build(payload,compiler,effect_cache(),root['eff_effect_id'],effect_codec().read_native_build,
                                 compiled_payload=compiled,resources=resources)
 
@@ -1404,7 +1444,7 @@ class ExportBatch:
         eiem_effect_mounts.assemble(self.roots,rows,eiem_shape_animation,BASIS)
         for row,request,state in zip(rows,self.requests,self.states):
             row['_authorData']=eiem_format.encode_format3_effect_author(state['source'],effect_baselines[state['source']],{k:v for k,v in row.items() if not k.startswith('_')},request.portable_payload)
-        eiem_effect_mounts.compile_clips(self.roots,rows)
+        eiem_effect_mounts.collect_animation_tracks(self.roots,rows)
         self.costs['author']+=(time.perf_counter()-phase)*1000
         phase=time.perf_counter()
         for request in self.requests:
@@ -1705,6 +1745,8 @@ class EFF_PT_effect_object(bpy.types.Panel):
                             effect_ui.hint(body,'导出按此逻辑 Prefab 命中，在游戏加载该特效时替换；播放和挂点由游戏调用者管理。')
                     elif key=='export':
                         effect_ui.hint(body,'选中一个或多个特效，用“文件 → 导出 → EFF Mod 包”统一导出。')
+                        if not root.get(project_source.SOURCE_KEY):
+                            op=body.operator('eiem.effect_source_restore',icon='FILE_FOLDER');op.root_name=root.name
                         advanced,settings=body.panel('eff_export_advanced',default_closed=True);advanced.label(text='编译器 / 编辑数据')
                         if settings:
                             settings.prop(cfg,'compiler');settings.prop(cfg,'build_path')
@@ -1765,7 +1807,11 @@ class EFF_PT_effect_empty_create(bpy.types.Panel):
 @bpy.app.handlers.persistent
 def save_pre(_):
     for root in bpy.data.objects:
-        if root.get('eff_effect_document'):store(root,synchronize(root))
+        if not root.get('eff_effect_document'):continue
+        if not root.get(project_source.SOURCE_KEY):
+            try:ensure_project_source(root,migrate=True)
+            except (OSError,ValueError) as error:root.eff_effect.status=str(error)
+        store(root,synchronize(root))
 @bpy.app.handlers.persistent
 def clear_cache(*_):_CACHE.clear();_FIELD_ROWS.clear();_field_key.cache_clear();preview.clear_cache();curve_editor.clear_cache();gradient_editor.clear_cache()
 
@@ -1773,6 +1819,10 @@ def clear_cache(*_):_CACHE.clear();_FIELD_ROWS.clear();_field_key.cache_clear();
 def upgrade_loaded(*_):
     for root in bpy.data.objects:
         if not root.get('eff_effect_document'):continue
+        try:ensure_project_source(root)
+        except (OSError,ValueError) as error:
+            root.eff_effect.status=str(error)
+            continue
         edit=editor(root);members=objects(root)
         for obj in members:
             gradient_editor.prepare(obj,edit,json.loads(obj.get('eff_effect_components','[]')))
@@ -1797,6 +1847,7 @@ def upgrade_loaded(*_):
 CLASSES=(EFF_PG_effect_choice,EFF_PG_effect_angle,EFF_PG_effect_key,EFF_PG_effect_object,EFF_PG_effect_texture,EFF_OT_effect_import,EFF_OT_effect_create_blank,EFF_OT_effect_edit_import,EFF_OT_effect_research_report,EFF_OT_effect_block,EFF_OT_effect_array,EFF_OT_effect_mask_toggle,EFF_OT_effect_bool_toggle,EFF_OT_effect_module_copy,EFF_OT_effect_module_paste,EFF_OT_effect_emitter_copy,EFF_OT_effect_emitter_paste,EFF_OT_effect_use_particle_emission,EFF_OT_effect_continuous,EFF_OT_effect_emitter_add,EFF_OT_effect_emitter_remove,EFF_OT_effect_pointer,EFF_OT_effect_resource,EFF_OT_effect_select,EFF_OT_effect_key,EFF_OT_effect_texture_open,EFF_OT_effect_mesh_edit,EFF_OT_effect_assets_expand,EFF_OT_effect_export,EFF_OT_effect_build,EFF_OT_effect_preview,EFF_PT_effect_object,EFF_PT_effect_empty_create)
 CLASSES+=(EFF_OT_effect_preview_seek,EFF_OT_effect_mount_select,EFF_PT_effect_mount)
 CLASSES+=(EFF_OT_effect_mesh_place,)
+CLASSES+=(EFF_OT_effect_source_restore,)
 
 def menu_import(self,context):
     self.layout.operator('eiem.effect_import',text='EFF 特效（空物体）')

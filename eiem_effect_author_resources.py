@@ -84,6 +84,19 @@ def externalize(edit, payload):
     overrides = {r['identity']: r for r in payload.get('objects', [])}
     owned = {i for i in additions if view.objects[i]['classId'] in KINDS}
     owned.update(i for i in overrides if view.objects[i]['classId'] in KINDS)
+    # A source variant can explicitly contain a different shader than the
+    # game Material at the recorded logical path. EFFMAT edits inherit that
+    # path's shader, so keep these Materials in the compiled effect.
+    embedded = set(reader.manifest.get('runtimeEmbeddedBundles', []))
+    native_materials = set()
+    if embedded:
+        for identity in owned:
+            if view.objects[identity]['classId'] != 21:
+                continue
+            shader = resource_set.target(view, identity, view.value(identity).get('m_Shader', {}))
+            if shader and view.objects[shader].get('sourceBundle') in embedded:
+                native_materials.add(identity)
+        owned.difference_update(native_materials)
     resources = dict(materials={}, textures=[], meshes=[], bindings=[])
     if not owned:
         return compiled, resources
@@ -217,8 +230,8 @@ def externalize(edit, payload):
         if __package__:from . import eiem_effect_scope as scope
         else:import eiem_effect_scope as scope
         scene = scope.scene_ids(edit, payload['emitterScope'])
-    for owner in sorted(scene):
-        if owner not in view.objects or view.objects[owner]['classId'] in KINDS:
+    for owner in sorted(scene | native_materials):
+        if owner not in view.objects or (view.objects[owner]['classId'] in KINDS and owner not in native_materials):
             continue
         value = view.state['values'].get(owner, {})
         for path, ptr in resource_set.pointers(value):
@@ -227,15 +240,18 @@ def externalize(edit, payload):
                 continue
             field = '$' + ''.join('[' + str(k) + ']' if isinstance(k, int) else '.' + k for k in path)
             row = component_rows.get(owner) or added_rows.get(owner)
-            if row is None:
+            if row is None and owner not in additions:
                 row = dict(identity=owner, sourceDataSha256=edit.state['hashes'][owner], data=copy.deepcopy(value))
                 compiled.setdefault('objects', []).append(row)
                 component_rows[owner] = row
-            _write_pointer(row['data'], field, dict(m_FileID=0, m_PathID=0))
+            if row is not None:
+                _write_pointer(row['data'], field, dict(m_FileID=0, m_PathID=0))
             compiled.setdefault('authorReferences', []).append(dict(owner=owner, field=field,
                 resource=ids[target], type=KINDS[view.objects[target]['classId']]))
     compiled['objects'] = [r for r in compiled.get('objects', []) if r['identity'] not in owned]
-    compiled.pop('assets', None)
+    compiled['assets'] = [row for row in compiled.get('assets', []) if row['identity'] in native_materials]
+    if not compiled['assets']:
+        compiled.pop('assets')
     author_slots = {(r['owner'], r['field']) for r in compiled.get('authorReferences', [])}
     compiled['gameReferences'] = [r for r in compiled.get('gameReferences', [])
         if r['owner'] not in owned and (r['owner'], r['field']) not in author_slots]

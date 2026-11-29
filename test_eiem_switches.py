@@ -177,6 +177,7 @@ assert addon.switch_key_from_event(KeyEvent("NUMPAD_PLUS", shift=True)) == "SHIF
 assert addon.switch_key_from_event(KeyEvent("NUMPAD_MINUS")) == "NUMPADMINUS"
 assert addon.switch_key_from_event(KeyEvent("NUMPAD_ASTERIX")) == "NUMPADMULTIPLY"
 assert addon.switch_key_from_event(KeyEvent("NUMPAD_SLASH")) == "NUMPADDIVIDE"
+assert addon.switch_key_from_event(KeyEvent("SLASH")) == "/"
 assert addon.switch_key_from_event(KeyEvent("NUMPAD_PERIOD")) == "NUMPADDECIMAL"
 assert addon.classify_switch_key_event(KeyEvent("A")) == ("KEY", "A")
 assert addon.classify_switch_key_event(KeyEvent("LEFT_CTRL")) == ("WAIT", None)

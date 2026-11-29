@@ -5,6 +5,7 @@ import struct
 import sys
 import types
 from pathlib import Path
+import json
 
 import bpy
 from mathutils import Vector
@@ -341,5 +342,16 @@ try:
     raise AssertionError('Incomplete source attributes were silently replaced')
 except ValueError as error:
     assert 'both be present' in str(error)
+
+mapped = make_object('MappedTangentUV')
+expected = export(mapped, 'mapped-tangent-original')
+mapped.data.uv_layers['UV0'].name = 'TextureCoordinates'
+mapped.data[addon.UV_SLOT_MAP] = json.dumps([
+    {'channel': 0, 'layer': 'TextureCoordinates'},
+    {'channel': 2, 'layer': 'UV2'},
+])
+actual = export(mapped, 'mapped-tangent-renamed')
+assert actual['uvs'] == expected['uvs']
+assert actual['tangents'] == expected['tangents']
 
 print('EFF_TANGENT_EXPORT_OK')
