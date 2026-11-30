@@ -425,13 +425,13 @@ def visible_texture_slots(material, items=None):
 
 
 LABELS = {
-    '_BaseColor': '基础颜色与透明度', '_BaseMap': '基础颜色 D（A 为透明度）',
+    '_BaseColor': '基础颜色与透明度', '_BaseMap': '基础颜色贴图 D',
     '_BumpMap': '法线贴图 N', '_BumpScale': '法线强度', '_MetallicGlossMap': 'PBR 参数贴图 P',
     '_Metallic': '金属度', '_Smoothness': '光滑度', '_Specular': '高光强度',
     '_EmissionMap': '发光贴图 E', '_EmissionColor': '发光颜色', '_EmissionBrightness': '发光亮度',
     '_EmissionAlphaBrightBreathSpeed': '呼吸速度', '_EmissionAlphaBrightBreathScaleMin': '最暗倍率',
-    '_EmissionAlphaBrightBreathScaleMax': '最亮倍率', '_BaseMapUVSpeed': 'D 图滚动速度（U/V）',
-    '_EmissionMapUVSpeed': 'E 图滚动速度（U/V）', '_AlphaClipThreshold': '镂空阈值',
+    '_EmissionAlphaBrightBreathScaleMax': '最亮倍率', '_BaseMapUVSpeed': 'D 图 UV 流动速度',
+    '_EmissionMapUVSpeed': 'E 图 UV 流动速度', '_AlphaClipThreshold': '镂空阈值',
     '_ClearCoatColor': '涂层颜色', '_ClearCoatSmoothness': '涂层光滑度',
     '_ClearCoatMetallic': '涂层金属度', '_ClearCoatNormalMode': '涂层法线来源',
     '_ClearCoatMask': '清漆覆盖遮罩', '_SpecRampMap': '高光颜色 Ramp',
@@ -455,12 +455,13 @@ LABELS = {
     '_MainTex': '特效主图', '_BlendTex': '混合图', '_MaskTex': '透明遮罩',
     '_DisturbTex1': 'UV 扰动图', '_NormalMap': '法线图', '_TintColor': '主图颜色',
     '_TintColorIntensity': '主图亮度', '_TintColorAlpha': '主图不透明度', '_BlendTint': '混合图颜色（Shader 支持 HDR）',
-    '_MainTexUVSpeed': '主图速度（U/V）', '_BlendTexUVSpeed': '混合图速度（U/V）',
-    '_MaskTexUVSpeed': '遮罩速度（U/V）', '_UseMainTexAsAlpha': '主图参与 Alpha',
+    '_MainTexUVSpeed': '主图 UV 流动速度', '_BlendTexUVSpeed': '混合图 UV 流动速度',
+    '_MaskTexUVSpeed': '遮罩 UV 流动速度', '_UseMainTexAsAlpha': '主图用 R 通道作透明度',
     '_MainUVSet': '主图 UV 模式', '_BlendUVSet': '混合图 UV 模式', '_MaskUVSet': '遮罩 UV 模式',
     '_MainTexUVRotate': '主图固定角度（度）', '_BlendTexUVRotate': '混合图固定角度（度）',
     '_MaskTexUVRotate': '遮罩固定角度（度）', '_DisturbUVRotate1': '扰动图固定角度（度）',
-    '_NormalMapUVRotate': '法线图固定角度（度）', '_DisturbUVSpeed1': '扰动图速度（U/V）',
+    '_NormalMapUVRotate': '法线图固定角度（度）', '_DisturbUVSpeed1': '扰动图 UV 流动速度',
+    '_NormalMapUVSpeed': '法线图 UV 流动速度',
     '_DisturbUVSet1': '扰动图 UV 模式', '_NormalMapUVSet': '法线图 UV 模式',
     '_UseMaskTexAsAlpha': '遮罩参与 Alpha', '_Cull': '绘制面', '_ZWrite': '深度写入',
     '_TransparentDepthWrite': '透明深度写入', '_ZTest': '深度比较',
@@ -475,5 +476,11 @@ LABELS.update({
 })
 
 
+TEXTURE_TRANSFORMS = {'eiem_texture_scale.': 'UV 缩放', 'eiem_texture_offset.': 'UV 固定偏移'}
+
+
 def label(key):
-    return LABELS.get(property_name(key), property_name(key)) or '渲染队列'
+    name = property_name(key)
+    caption = LABELS.get(name, name) or '渲染队列'
+    transform = TEXTURE_TRANSFORMS.get(key.partition('.')[0] + '.')
+    return f'{caption} · {transform}' if transform else caption

@@ -42,6 +42,8 @@ class Layout:
     def prop(self,owner,name,**kwargs):
         getattr(owner,name)
         self.fields.append((getattr(owner,'key',''),name))
+        if 'index' in kwargs:
+            self.labels.append((kwargs.get('text'), kwargs['index']))
     def operator(self,*args,**kwargs):return type('Operation',(),{})()
 
 try:
@@ -124,7 +126,7 @@ try:
     assert ('eiem_float._UseEmission','boolean') in fields
     assert ('eiem_float._EmissionBrightness','scalar') not in fields
     assert ('eiem_texture._EmissionMap','text') in fields, 'unknown shader raw view must show disabled source textures'
-    assert ('eiem_texture_scale._HighlightMap','vector2') not in fields, 'unused empty transform was exposed'
+    assert ('eiem_texture_scale._HighlightMap','uv_scale') not in fields, 'unused empty transform was exposed'
     assert '_HighlightMap' in editor.texture_slots(mat)
     row=editor._row(mat,'eiem_float._UseEmission');row.boolean=True
     assert mat['eiem_float._UseEmission']=='1'
@@ -170,7 +172,8 @@ try:
     assert controls==([(r.name,r.key) for r in mat.eiem_editor_values],[(g.name,g.expanded) for g in mat.eiem_editor_groups])
     for key in extra:
         assert any(field[0]==key for field in fields),f'expanded section lost {key}'
-    assert ('eiem_texture_scale._EmissionMap','vector2') in fields
+    assert ('eiem_texture_scale._EmissionMap','uv_scale') in fields
+    assert ('UV 缩放','LEFT') in labels and ('U',0) in labels and ('V',1) in labels
     assert ('eiem_source','text') in fields
     for label in ('_EmissionBrightness','_BaseColor','_ExtraInteger','_BaseMap','渲染队列'):
         assert (label,'LEFT') in labels,f'{label} is not left aligned'
@@ -322,9 +325,21 @@ try:
         assert abs(float(effect['eiem_value4._MainTexUVRotateMat'].split(',')[1])-1)<1e-6
         editor._row(effect,'eiem_float._BlendUVSet').choice='UV1'
         assert effect['eiem_value4._BlendTexUVWeights']=='0,1,0,0'
-        fields=[];editor.draw(Layout(fields),effect)
+        fields=[];labels=[];editor.draw(Layout(fields, labels),effect)
         assert ('eiem_float._MainTexUVRotate','scalar') not in fields, 'static angle should stay in secondary parameters'
         assert ('eiem_float._MainUVSet','choice') in fields
+        assert ('eiem_texture_offset._MainTex','uv_offset') in fields, 'main UV offset was buried in secondary parameters'
+        assert ('UV 固定偏移','LEFT') in labels
+        assert ('eiem_texture_scale._UnknownSourceTex','uv_scale') in fields, 'standalone texture lost its scale'
+        effect.eiem_editor_search = '固定偏移'
+        fields=[];editor.draw(Layout(fields),effect)
+        assert ('eiem_texture_offset._MainTex','uv_offset') in fields
+        assert ('eiem_texture_offset._BlendTex','uv_offset') not in fields, 'search exposed an inactive layer'
+        effect.eiem_editor_search = ''
+        offset = effect.eiem_editor_values['eiem_texture_offset._MainTex']
+        offset.uv_offset[1] = -0.125
+        assert effect['eiem_texture_offset._MainTex'] == '0.25,-0.125', 'editing V changed another axis or field'
+        offset.uv_offset[1] = 0.5
         assert ('','eiem_editor_vfx_surface') in fields, 'VFX surface mixing selector is missing'
         assert editor.features.surface_mode(effect)==1, 'source Alpha blend should be recognized'
         animation=package.eiem_blender_addon.material_animation
@@ -374,7 +389,7 @@ try:
         fields=[];editor.draw(Layout(fields),effect)
         for slot in disabled_slots:
             assert ('eiem_texture.'+slot,'text') not in fields, 'disabled feature exposed '+slot
-            assert ('eiem_texture_scale.'+slot,'vector2') not in fields, 'disabled feature exposed UV controls for '+slot
+            assert ('eiem_texture_scale.'+slot,'uv_scale') not in fields, 'disabled feature exposed UV controls for '+slot
         for slot in ('_MainTex','_UnknownSourceTex'):
             assert ('eiem_texture.'+slot,'text') in fields, 'unconditional or unrecognised texture was hidden: '+slot
         assert before=={key:str(value) for key,value in effect.items() if not key.startswith('eiem_editor_')}, 'visibility changed native material data'
@@ -417,8 +432,8 @@ try:
                 assert ('eiem_value4.'+uv[1],'uv_speed') in fields, 'layer lost independent UV speed: '+slot
                 assert ('eiem_float.'+uv[2],'scalar') in fields, 'layer lost static UV angle: '+slot
                 assert not any(key=='eiem_value4.'+uv[3] for key,_ in fields), 'derived GPU matrix crowded normal UI'
-                assert ('eiem_texture_scale.'+slot,'vector2') in fields, 'layer lost texture tiling: '+slot
-                assert ('eiem_texture_offset.'+slot,'vector2') in fields, 'layer lost texture offset: '+slot
+                assert ('eiem_texture_scale.'+slot,'uv_scale') in fields, 'layer lost texture tiling: '+slot
+                assert ('eiem_texture_offset.'+slot,'uv_offset') in fields, 'layer lost texture offset: '+slot
             if item['key']=='main':
                 assert ('eiem_float._UsePolarUV','boolean') not in fields, 'PolarUV must be selected per texture layer'
         labels=[];editor.draw(Layout([],labels),effect)

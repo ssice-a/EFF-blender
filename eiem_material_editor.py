@@ -283,9 +283,14 @@ class EFF_PG_material_value(bpy.types.PropertyGroup):
                               description='对应 Unity 材质的实际 m_CustomRenderQueue',
                               get=lambda s: _number(s, True), set=lambda s,v: _put(s, str(v)))
     scalar: FloatProperty(precision=4, get=lambda s: _number(s), set=lambda s,v: _put(s, format(v, '.9g')))
-    vector2: FloatVectorProperty(size=2, precision=4, get=lambda s: _vector(s,2), set=_set_vector)
+    vector2: FloatVectorProperty(size=2, precision=4, get=lambda s: _vector(s, 2), set=_set_vector)
+    uv_scale: FloatVectorProperty(size=2, precision=4, get=lambda s: _vector(s, 2), set=_set_vector,
+                                 description='乘以对应轴的 UV 坐标。1 为原比例，2 为两倍平铺')
+    uv_offset: FloatVectorProperty(size=2, precision=4, get=lambda s: _vector(s, 2), set=_set_vector,
+                                  description='加到对应轴的 UV 坐标。0 为无偏移，0.25 为四分之一张贴图')
     vector4: FloatVectorProperty(size=4, precision=4, get=lambda s: _vector(s,4), set=_set_vector)
-    uv_speed: FloatVectorProperty(size=2, precision=4, get=lambda s: _vector(s,4)[:2], set=_set_uv_speed)
+    uv_speed: FloatVectorProperty(size=2, precision=4, get=lambda s: _vector(s, 4)[:2], set=_set_uv_speed,
+                                 description='游戏时间驱动的 UV 变化率。0 停止该轴的流动，负值反向')
     choice: EnumProperty(items=_choices, get=lambda s: _number(s, True), set=lambda s,v: _put(s,str(v)))
     color: FloatVectorProperty(size=4, subtype='COLOR', precision=4, min=0.0, max=1.0,
                                soft_min=0.0, soft_max=1.0,
@@ -683,6 +688,13 @@ def _value_layout(layout, label):
     return value
 
 
+def _draw_uv_pair(layout, row, field, label, first=0):
+    value = _value_layout(layout, label)
+    value.prop(row, field, index=first, text='U')
+    value.prop(row, field, index=first + 1, text='V')
+    return value
+
+
 def draw_value(layout, material, key, simple=False):
     row = material.eiem_editor_values.get(key)
     kind = property_kind(key, material.get(key, '-1' if key == 'eiem_render_queue' else ''))
@@ -699,12 +711,35 @@ def draw_value(layout, material, key, simple=False):
                             *(row[1] for row in features.VFX_UV.values())):
         field = 'uv_speed'
     label = features.label(key) if simple else name or '渲染队列'
-    value = _value_layout(layout, label)
-    value.prop(row, field, text='')
+    packed_speed = simple and name == '_VFXSpecialParam' and kind == 'VECTOR4'
+    if packed_speed:
+        value = _draw_uv_pair(layout, row, field, 'VFX 主图流动速度')
+    elif field == 'uv_speed':
+        value = _draw_uv_pair(layout, row, field, label)
+    else:
+        value = _value_layout(layout, label)
+        value.prop(row, field, text='')
     if _parameter_kind(material, key) in _PARAMETER_CHANNELS:
         active = any(item.key == key for item in material.eiem_material_parameters)
         op = value.operator('eiem.material_parameter', text='', icon='DECORATE_KEYFRAME' if active else 'DRIVER', depress=active)
         op.material_name, op.key = material.name, key
+    if packed_speed:
+        _draw_uv_pair(layout, row, field, 'VFX 混合图流动速度', first=2)
+
+
+def _texture_transform_keys(slot):
+    return tuple(prefix + slot for prefix in features.TEXTURE_TRANSFORMS)
+
+
+def _draw_texture_transforms(layout, material, slot, heading=''):
+    scale, offset = _texture_transform_keys(slot)
+    fields = [(key, field) for key, field in ((scale, 'uv_scale'), (offset, 'uv_offset'))
+              if key in material and _matches(material, key)]
+    if fields and heading:
+        layout.label(text=heading)
+    for key, field in fields:
+        label = features.TEXTURE_TRANSFORMS[key.partition('.')[0] + '.']
+        _draw_uv_pair(layout, material.eiem_editor_values[key], field, label)
 
 
 def context_material(context, material_name=''):
@@ -804,16 +839,13 @@ def _draw_raw(layout, material):
             if key not in switches:
                 draw_value(box, material, key)
     transforms = layout.box()
-    transforms.prop(material, 'eiem_editor_uv_expanded', text='贴图变换',
+    transforms.prop(material, 'eiem_editor_uv_expanded', text='贴图 UV 缩放与固定偏移',
                     icon='TRIA_DOWN' if material.eiem_editor_uv_expanded else 'TRIA_RIGHT', emboss=False)
     if material.eiem_editor_uv_expanded:
         for name in texture_slots(material):
             if not str(material.get('eiem_texture.' + name, '')).strip():
                 continue
-            for kind in ('texture_scale.', 'texture_offset.'):
-                key='eiem_'+kind+name
-                if key in material:
-                    draw_value(transforms,material,key)
+            _draw_texture_transforms(transforms, material, name, heading=name)
 
 
 def _draw_info(layout, material):
@@ -847,8 +879,12 @@ def _draw_texture(layout, material, slot):
 def _draw_textures(layout, material, items):
     box = layout.box()
     box.label(text='贴图')
+    feature_slots = {slot for item in items for slot in item['slots']}
     for slot in features.visible_texture_slots(material, items):
         _draw_texture(box, material, slot)
+        if slot not in feature_slots:
+            heading = features.label('eiem_texture.' + slot) if not _matches(material, 'eiem_texture.' + slot) else ''
+            _draw_texture_transforms(box, material, slot, heading=heading)
     box.operator('eiem.material_texture_add', icon='ADD').material_name = material.name
 
 
@@ -873,9 +909,10 @@ def _draw_surface(layout, material, ownership):
 def _draw_feature(layout, material, item, ownership, items, profile_name):
     keys = list(ownership.get('_keys_by_owner', {}).get(item['key'], ()))
     query = material.eiem_editor_search.strip().casefold()
+    slot_keys = (key for slot in item['slots'] for key in ('eiem_texture.' + slot, *_texture_transform_keys(slot)))
     if (query and query not in item['label'].casefold()
             and not any(_matches(material, key) for key in keys)
-            and not any(_matches(material, 'eiem_texture.' + slot) for slot in item['slots'])):
+            and not any(_matches(material, key) for key in slot_keys if key in material)):
         return
     state = material.eiem_editor_groups[item['key']]
     box = layout.box()
@@ -896,8 +933,6 @@ def _draw_feature(layout, material, item, ownership, items, profile_name):
         box.label(text='E 图 Alpha 控制呼吸参与度；开启时联动角色 VFX')
     if item['key'] == 'main' and profile_name == 'vfx':
         box.label(text='MainTex 默认白；TintColor 是 Shader 主色，亮度与不透明度另有参数。')
-        box.label(text='每层单独选择 UV0、UV1、PolarUV 或 ScreenUV；速度按游戏时间推进。')
-        box.label(text='MainTex 速度 XY 按时间、ZW 按 Custom1.X；主图 Alpha 开关独立控制。')
     if item['key'] == 'blend' and profile_name == 'vfx':
         box.label(text='BlendTex 默认黑；BlendTint 在 Shader 中标记 HDR / Gamma。')
         box.label(text='BlendTex UV 速度 XY 按时间、ZW 按 Custom1.Y。')
@@ -927,15 +962,15 @@ def _draw_feature(layout, material, item, ownership, items, profile_name):
         if _matches(material, key):
             if name in primary or query:
                 draw_value(box, material, key, True)
+                if item['key'] == 'main' and profile_name == 'vfx' and name == '_UseMainTexAsAlpha':
+                    box.label(text='关闭时 RGB 上色，A 控制透明度。')
                 if item['key'] == 'blend' and profile_name == 'vfx' and name == '_BlendTint':
                     box.prop(material, 'eiem_blend_brightness', text='混合图亮度 (HDR)')
             else:
                 secondary.append(key)
     for slot in item['slots']:
-        for suffix in ('texture_scale.', 'texture_offset.'):
-            key = 'eiem_' + suffix + slot
-            if key in material and _matches(material, key):
-                secondary.append(key)
+        heading = features.label('eiem_texture.' + slot) if len(item['slots']) > 1 else ''
+        _draw_texture_transforms(box, material, slot, heading=heading)
     for child in items:
         if child['parent'] == item['key']:
             _draw_feature(box, material, child, ownership, items, profile_name)

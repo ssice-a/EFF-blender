@@ -550,8 +550,8 @@ def validate_plan(obj, payload):
     AUTHOR.document.require(payload["scope"] in {"ALL", "DYNAMICS", "COLLISION", "ADVANCED", "PRESET"}, "参数复制区域无效")
     if payload["scope"] == "PRESET" and payload.get("chainType") is not None:
         target_type = NATIVE.native_field(obj, full_path("clothType"))
-        AUTHOR.document.require(target_type is not None and int(target_type.value if target_type.floating else target_type.integer) == payload["chainType"],
-                                "Physics 预设的模拟类型与目标链不匹配")
+        AUTHOR.document.require(target_type is not None and read_number(obj, "clothType") == payload["chainType"],
+                                "预设的模拟类型与目标链不匹配")
     wanted = set()
     for record in records:
         AUTHOR.document.native_parameter(record)
@@ -565,7 +565,7 @@ def validate_plan(obj, payload):
         elif obj.eiem_physics.kind == "NATIVE_GROUP":
             raise ValueError("Physics: 目标组缺少参数：" + path)
         if obj.eiem_physics.kind == "GROUP" and path == "serializeData.clothType":
-            AUTHOR.document.require(record["value"] == 1,
+            AUTHOR.document.require(record["value"] == AUTHOR.document.BONE_CLOTH,
                                     "新增骨链使用 BoneCloth，不能将其他模拟类型当作相同模板复制")
     for parameter, keys in payload["curves"].items():
         AUTHOR.document.require(parameter in permitted and parameter in NATIVE.CURVE_PARAMETER_INDEX and

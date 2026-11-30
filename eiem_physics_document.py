@@ -14,6 +14,7 @@ COORDINATE = "unity-y-up-left-handed"
 PARAMETERS = ("gravity", "stablizationTimeAfterReset", "gravityFalloff",
               "blendWeight", "animationPoseRatio")
 DEFAULTS = dict(zip(PARAMETERS, (9.8, 0.1, 0.0, 1.0, 0.0)))
+BONE_CLOTH = 1
 ROLES = ("FIXED", "MOVE", "IGNORE")
 SHAPES = ("SPHERE", "CAPSULE")
 LIMIT = 16 * 1024 * 1024
@@ -33,6 +34,53 @@ def default_radius():
         {"time": 1.0, "value": 1.0, "inSlope": 0.0, "outSlope": 0.0,
          "weightedMode": 0, "inWeight": 1 / 3, "outWeight": 1 / 3},
     ], "preInfinity": 2, "postInfinity": 2, "rotationOrder": 4}
+
+
+def default_bone_cloth():
+    """Authoring initial values for the editable BeyondBoneCloth fields."""
+    def curve(value):
+        flat = default_radius()
+        return {"value": value, "useCurve": False, "curve": {
+            "m_Curve": flat["keys"], "m_PreInfinity": flat["preInfinity"],
+            "m_PostInfinity": flat["postInfinity"], "m_RotationOrder": flat["rotationOrder"]}}
+
+    def limit(value, enabled=False):
+        return {"value": value, "use": enabled}
+
+    return {
+        "clothType": BONE_CLOTH,
+        **DEFAULTS,
+        "gravityDirection": {"x": 0.0, "y": -1.0, "z": 0.0},
+        "damping": curve(0.05),
+        "angleRestorationConstraint": {"useAngleRestoration": True, "stiffness": curve(0.5),
+                                       "velocityAttenuation": 0.8, "gravityFalloff": 0.0},
+        "angleLimitConstraint": {"useAngleLimit": False, "limitAngle": curve(60.0), "stiffness": 1.0},
+        "distanceConstraint": {"stiffness": curve(1.0)},
+        "tetherConstraint": {"distanceCompression": 0.4},
+        "triangleBendingConstraint": {"stiffness": 1.0},
+        "inertiaConstraint": {
+            "worldInertia": 1.0, "localInertia": 1.0, "movementInertiaSmoothing": 0.4,
+            "depthInertia": 0.0, "anchorInertia": 0.0, "centrifualAcceleration": 0.0,
+            "movementSpeedLimit": limit(5.0, True), "rotationSpeedLimit": limit(720.0, True),
+            "localMovementSpeedLimit": limit(5.0), "localRotationSpeedLimit": limit(720.0),
+            "particleSpeedLimit": limit(4.0, True), "teleportMode": 0,
+            "teleportDistance": 0.5, "teleportRotation": 90.0,
+        },
+        "motionConstraint": {"useMaxDistance": False, "maxDistance": curve(0.3),
+                             "useBackstop": False, "backstopRadius": 0.1,
+                             "backstopDistance": curve(0.0), "stiffness": 1.0},
+        "wind": {"influence": 1.0, "frequency": 1.0, "turbulence": 1.0, "blend": 0.7,
+                 "synchronization": 0.7, "depthWeight": 0.0, "movingWind": 0.0},
+        "colliderCollisionConstraint": {"mode": 1, "friction": 0.05, "limitDistance": curve(0.05)},
+        "selfCollisionConstraint": {"selfMode": 0, "surfaceThickness": curve(0.005),
+                                     "syncMode": 0, "clothMass": 0.0},
+        "updateMode": 10, "clothSimulateWeight": 1.0, "rotationalInterpolation": 0.5,
+        "rootRotation": 0.0, "resetSimulationToAnimationPoseWhenWeightLow": False,
+        "resetSimulationToAnimationPoseWeightThreshold": 0.01,
+        "clothAnimatorAbilityLODThreshold": 2, "clothAnimatorLODThreshold": 9, "clothLodFadeTime": 2.0,
+        "cullingSettings": {"cameraCullingMode": 30, "cameraCullingMethod": 0,
+                            "distanceCullingLength": limit(30.0), "distanceCullingFadeRatio": 0.2},
+    }
 
 
 def require(condition, message):

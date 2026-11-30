@@ -8,10 +8,14 @@ import bpy
 from mathutils import Matrix, Quaternion, Vector
 
 addon_path, output = map(Path, sys.argv[sys.argv.index("--")+1:])
-spec = importlib.util.spec_from_file_location("eiem_physics_test", addon_path)
-addon = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = addon
-spec.loader.exec_module(addon); addon.register()
+spec = importlib.util.spec_from_file_location(
+    "eiem_physics_test", addon_path.with_name("__init__.py"),
+    submodule_search_locations=[str(addon_path.resolve().parent)])
+package = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = package
+spec.loader.exec_module(package)
+addon = package.eiem_blender_addon
+addon.register()
 physics = addon.physics_authoring
 nodes = [("",-1,(0,0,0),(0,0,0,1),(1,1,1)),
          ("Rig",0,(0.3,1,0.2),(0,0,0.6,0.8),(2,2,2))]
@@ -231,8 +235,46 @@ for bone in rig.data.edit_bones:
 assert bpy.ops.eiem.physics_edit(action="CREATE") == {"FINISHED"}
 ui_group = bpy.context.object
 assert ui_group.eiem_physics.kind == "GROUP" and bpy.context.mode == "OBJECT"
+editor = physics.editor
+assert editor.read_number(ui_group, "clothType") == 1
+assert editor.has_parameter(ui_group, "angleLimitConstraint.useAngleLimit")
+assert editor.has_parameter(ui_group, "inertiaConstraint.worldInertia")
+assert editor.has_parameter(ui_group, "colliderCollisionConstraint.friction")
+assert physics.native.curve_mapping_node(ui_group, physics.native.ANGLE_CURVE_PARAMETER)
+scene = bpy.context.scene
+preset_index = next(i for i, preset in enumerate(scene.eiem_physics_editor_presets)
+                    if preset.name == "Chen 软飘带")
+editor.set_scene_preset_index(scene, preset_index)
+nodes_before = [(node.bone_id, node.role) for node in ui_group.eiem_physics.nodes]
+ui_group.eiem_physics.colliders.add().object = collider
+collision_before = editor.capture_parameters(ui_group, "COLLISION")
+assert bpy.ops.eiem.physics_editor_action(action="APPLY_PRESET", target=ui_group.name) == {"FINISHED"}
+assert [(node.bone_id, node.role) for node in ui_group.eiem_physics.nodes] == nodes_before
+assert [ref.object for ref in ui_group.eiem_physics.colliders] == [collider]
+assert editor.capture_parameters(ui_group, "COLLISION") == collision_before
+ui_group.eiem_physics_editor_values.p_angleLimitConstraint_limitAngle_value = 47
 ui_document = physics.author_document([ui_group], "test.skeleton")
 assert len(ui_document["groups"][0]["nodes"]) == 2
+assert any(item["path"] == physics.native.ANGLE_CURVE_PARAMETER + ".value" and item["value"] == 47
+           for item in ui_document["groups"][0]["nativeParameters"])
+
+# An old compact chain keeps its authored values and explicit references when
+# the saved project is upgraded.
+legacy_group = physics.duplicate_group(ui_group)
+legacy_group.eiem_native_physics.fields.clear()
+legacy_group.eiem_physics.native_parameter_snapshot = ""
+legacy_group.eiem_physics.gravity = 4
+legacy_group.eiem_physics.node_radius = .012
+legacy_radius = physics.author_radius_record(legacy_group)
+assert physics.rebuild_existing_author_groups() is None
+assert physics.native.is_parameter_group(legacy_group)
+assert editor.read_number(legacy_group, "gravity") == 4
+assert physics.author_radius_record(legacy_group) == legacy_radius
+assert [(node.bone_id, node.role) for node in legacy_group.eiem_physics.nodes] == nodes_before
+assert [ref.object for ref in legacy_group.eiem_physics.colliders] == [collider]
+editor.delete_author_chain(legacy_group)
+ui_group.eiem_physics.colliders.clear()
+
 rig.data.bones.active = rig.data.bones["Extra"]
 assert bpy.ops.eiem.physics_edit(action="SPHERE") == {"FINISHED"}
 ui_collider = bpy.context.object

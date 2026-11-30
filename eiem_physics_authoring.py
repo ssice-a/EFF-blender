@@ -1,4 +1,5 @@
 """Blender authoring for new Physics groups. Native application is separate."""
+from functools import lru_cache
 import hashlib
 import importlib.util
 import json
@@ -282,7 +283,7 @@ def author_curve_mapping_edited(obj, parameter, keys):
 
 
 def rebuild_existing_author_groups():
-    """Upgrade saved pre-v3 helpers after add-on registration completes."""
+    """Restore editable author groups after add-on registration or file load."""
     if not hasattr(bpy.data, "objects"):
         return .05
     found = False
@@ -293,17 +294,19 @@ def rebuild_existing_author_groups():
               if hasattr(obj, "eiem_physics") and obj.eiem_physics.kind == "GROUP"]
     for obj in groups:
         found = True
-        if native.curve_mapping_node(obj, native.NODE_RADIUS_PARAMETER) is None:
-            radius = author_radius_record(obj) if author_radius_curve(obj) is not None or \
-                native.is_parameter_group(obj) else document.default_radius()
-            load_author_radius(obj, radius)
         ensure_author_native_fields(obj)
         if native.is_parameter_group(obj):
-            activate_author_full_projection(obj)
+            native.build_curve_mappings(obj)
         rebuild_group(obj)
     if found:
         native.ensure_curve_preview_timer()
     return None
+
+
+@bpy.app.handlers.persistent
+def refresh_loaded_author_groups(_unused):
+    if not bpy.app.timers.is_registered(rebuild_existing_author_groups):
+        bpy.app.timers.register(rebuild_existing_author_groups, first_interval=.05)
 
 
 def collection(rig, category=None):
@@ -578,7 +581,7 @@ def depsgraph_physics_updated(scene, depsgraph):
         bpy.app.timers.register(flush_armature_visuals, first_interval=.15)
 
 
-def create_group(rig, selection, name="物理链", template=None):
+def create_group(rig, selection, name="物理链", template=None, *, imported=None):
     document.require(len(selection) >= 2, "至少选择一根固定根骨和一根运动骨骼")
     document.require(all(b.id_data == rig.data for b in selection), "骨骼必须属于同一个共享 Rig")
     selected = {bone.name for bone in selection}
@@ -588,17 +591,24 @@ def create_group(rig, selection, name="物理链", template=None):
     obj = new_helper(name, rig, "GROUP")
     obj.parent = rig
     values = obj.eiem_physics
+    if imported is not None:
+        values.identity = imported["id"]
     for b, node in zip(selection, node_records):
         item = values.nodes.add()
         item.bone_id, item.role = bone_id(b), node["role"]
+    radius = document.default_radius()
+    fields = []
     if template:
+        radius = author_radius_record(template)
+        fields = author_native_field_records(template)
         for key in document.PARAMETERS:
             setattr(values, key, getattr(template.eiem_physics, key))
-        values.native_parameter_snapshot = template.eiem_physics.native_parameter_snapshot
-    load_author_radius(obj, author_radius_record(template) if template else document.default_radius())
-    if template and hasattr(obj, "eiem_native_physics"):
-        load_author_native_fields(obj, author_native_field_records(template))
-        activate_author_full_projection(obj)
+    elif imported is not None:
+        radius = imported.get("radius", radius)
+        fields = imported.get("nativeParameters") or []
+        for key, value in imported["parameters"].items():
+            setattr(values, key, value)
+    load_complete_author_fields(obj, fields, radius)
     rebuild_group(obj)
     bpy.context.scene.eiem_physics_group = obj
     return obj
@@ -723,9 +733,16 @@ def load_author_native_fields(obj, records):
 
 
 def ensure_author_native_fields(obj):
-    if obj and obj.eiem_physics.kind == "GROUP" and not len(obj.eiem_native_physics.fields) and \
-            obj.eiem_physics.native_parameter_snapshot:
-        load_author_native_fields(obj, author_native_field_records(obj))
+    state = obj.eiem_native_physics
+    if not len(state.fields) and obj.eiem_physics.native_parameter_snapshot:
+        records = author_native_field_records(obj)
+        load_author_native_fields(obj, records)
+    if native.native_number(obj, "serializeData.clothType", document.BONE_CLOTH) != document.BONE_CLOTH:
+        return
+    paths = {field.label for field in state.fields}
+    if not paths.issuperset(default_author_scalar_paths()) or not native.is_parameter_group(obj):
+        radius = author_radius_record(obj)
+        load_complete_author_fields(obj, author_native_field_records(obj), radius)
 
 
 def clear_author_parameter_action(obj):
@@ -963,6 +980,44 @@ def _author_values_as_native_fields(author):
     return values
 
 
+@lru_cache(maxsize=1)
+def default_author_fields():
+    return tuple((".".join(map(str, path)), value)
+                 for path, value in native.source.numeric_fields(
+                     {"serializeData": document.default_bone_cloth()}))
+
+
+@lru_cache(maxsize=1)
+def default_author_scalar_paths():
+    return frozenset(path for path, _ in default_author_fields() if ".curve.m_Curve." not in path)
+
+
+def load_complete_author_fields(obj, records, radius):
+    """Fill absent author fields while retaining existing scalar and curve values."""
+    fields = {record["path"]: record for record in records}
+    cloth_type = fields.get("serializeData.clothType", {}).get("value", document.BONE_CLOTH)
+    if int(cloth_type) == document.BONE_CLOTH:
+        existing_curves = {path.split(".curve.m_Curve.", 1)[0] for path in fields
+                           if ".curve.m_Curve." in path}
+        for path, value in default_author_fields():
+            curve, separator, _ = path.partition(".curve.m_Curve.")
+            if separator and curve in existing_curves:
+                continue
+            floating = type(value) is float
+            fields.setdefault(path, {"path": path, "floating": floating,
+                                     "value": value if floating else int(value)})
+    load_author_radius(obj, radius)
+    compact = {"parameters": {name: getattr(obj.eiem_physics, name) for name in document.PARAMETERS},
+               "radius": radius}
+    radius_prefix = native.NODE_RADIUS_PARAMETER + "."
+    fields = {path: record for path, record in fields.items() if not path.startswith(radius_prefix)}
+    for path, (floating, value) in _author_values_as_native_fields(compact).items():
+        fields[path] = {"path": path, "floating": floating, "value": float(value) if floating else int(value)}
+    load_author_native_fields(obj, [fields[path] for path in sorted(fields)])
+    if native.is_parameter_group(obj):
+        native.build_curve_mappings(obj)
+
+
 def author_native_parameters(obj, author):
     """Merge a copied native template with values edited on this author group."""
     merged = {}
@@ -1009,17 +1064,7 @@ def paste_group_parameters(scene, obj):
             obj.eiem_native_physics.ready = False
             for key, value in author["parameters"].items():
                 setattr(obj.eiem_physics, key, value)
-            if payload.get("nativeFields") is not None:
-                obj.eiem_physics.native_parameter_snapshot = json.dumps({
-                    "nativeType": payload.get("nativeType", "BeyondBoneCloth"),
-                    "nativeFields": payload["nativeFields"]}, ensure_ascii=False,
-                    separators=(",", ":"), allow_nan=False)
-            else:
-                obj.eiem_physics.native_parameter_snapshot = ""
-            load_author_radius(obj, author["radius"])
-            load_author_native_fields(obj, payload.get("nativeFields", ()))
-            if native.is_parameter_group(obj):
-                activate_author_full_projection(obj)
+            load_complete_author_fields(obj, payload.get("nativeFields", ()), author["radius"])
             if wanted_colliders is not None:
                 obj.eiem_physics.colliders.clear()
                 for collider in wanted_colliders:
@@ -1359,19 +1404,10 @@ def import_physics(filename, rig=None):
                          "当前 Rig 已包含同身份 Physics，请导入到新的 Rig")
         made_groups = []
         for g in payload["groups"]:
-            obj = create_group(rig, [by_path[n["bone"]] for n in g["nodes"]], g["name"])
-            obj.eiem_physics.identity = g["id"]
-            if obj.animation_data and obj.animation_data.action:
-                obj.animation_data.action[AUTHOR_CURVE_ACTION_MARKER] = g["id"]
+            obj = create_group(rig, [by_path[n["bone"]] for n in g["nodes"]], g["name"], imported=g)
             obj["eiem_physics_source_file"] = str(filename)
             for n, record in zip(obj.eiem_physics.nodes, g["nodes"]):
                 n.role = record["role"]
-            for key, value in g["parameters"].items():
-                setattr(obj.eiem_physics, key, value)
-            load_author_radius(obj, g.get("radius", document.default_radius()))
-            if g.get("nativeParameters") is not None:
-                load_author_native_fields(obj, g["nativeParameters"])
-                activate_author_full_projection(obj)
             rebuild_group(obj)
             made_groups.append(obj)
         by_id = {}
@@ -1804,8 +1840,8 @@ def register(api):
     bpy.types.Scene.eiem_physics_parameter_clipboard = StringProperty(options={"HIDDEN"})
     native.register(api["physics_authoring"], api)
     editor.register(api["physics_authoring"], native)
-    if not bpy.app.timers.is_registered(rebuild_existing_author_groups):
-        bpy.app.timers.register(rebuild_existing_author_groups, first_interval=.05)
+    refresh_loaded_author_groups(None)
+    bpy.app.handlers.load_post.append(refresh_loaded_author_groups)
     if depsgraph_physics_updated not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(depsgraph_physics_updated)
     bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
@@ -1816,6 +1852,8 @@ def register(api):
 
 def unregister():
     bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
+    if refresh_loaded_author_groups in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(refresh_loaded_author_groups)
     if depsgraph_physics_updated in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(depsgraph_physics_updated)
     if bpy.app.timers.is_registered(flush_armature_visuals):
