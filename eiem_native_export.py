@@ -1017,10 +1017,10 @@ def _prune_texture_compression_cache():
 def _compress_texture_blocks(base_pixels, width, height, mipmaps,
                              source_format, color_space, texconv,
                              source_pixels_hash=None):
-    target = texture_compression.target_format(source_format, color_space)
+    target = texture_compression.target_format(source_format, color_space, width=width, height=height)
     mip_count = max(width, height).bit_length() if mipmaps else 1
     expected_size = texture_compression._mip_extent(
-        width, height, mip_count, target['block_bytes'])
+        width, height, mip_count, target)
     pixels_hash = source_pixels_hash or hashlib.sha256(base_pixels).hexdigest().upper()
     # The game's DDS row orientation is vertically flipped relative to Blender pixels.
     flip_y = True
@@ -1134,7 +1134,7 @@ def collect_material(addon, source, mat, images, textures, temporary, encode,
         if not is_dds and (not isinstance(source_format, str) or not source_format):
             raise ValueError('源贴图缺少 Texture2D 格式元数据：' + profile['sourcePath'])
         # DDS describes its own encoding. Native template formats must not
-        # split its cache or turn a painted BC7 DDS into the slot's BC5.
+        # split its cache or change the compression of a block-sized DDS.
         cache_key = _texture_image_signature(addon, image, color_space,
                                              'DDS' if is_dds else source_format)
         payload = texture_cache.get(cache_key)
@@ -1145,7 +1145,6 @@ def collect_material(addon, source, mat, images, textures, temporary, encode,
             if is_dds:
                 if disk.is_file():
                     dds_bytes = disk.read_bytes()
-                    dds_source = disk
                 else:
                     packed = getattr(image, 'packed_file', None)
                     if packed is None:
@@ -1154,10 +1153,6 @@ def collect_material(addon, source, mat, images, textures, temporary, encode,
                         dds_bytes = bytes(packed.data)
                     except (AttributeError, TypeError, ValueError) as error:
                         raise ValueError('无法读取打包的 DDS 文件：' + str(disk)) from error
-                    dds_hash = hashlib.sha256(dds_bytes).hexdigest().upper()
-                    dds_source = Path(temporary) / 'dds-passthrough' / (dds_hash + '.dds')
-                    dds_source.parent.mkdir(parents=True, exist_ok=True)
-                    dds_source.write_bytes(dds_bytes)
                 parsed = texture_compression.parse_source_dds(dds_bytes)
                 if getattr(image, 'is_dirty', False):
                     png = Path(temporary)/(hashlib.sha256(section.encode()).hexdigest()+'.png')
@@ -1175,8 +1170,20 @@ def collect_material(addon, source, mat, images, textures, temporary, encode,
                     payload = dict(converted, pixelLabel=token(disk.stem or image.name),
                                    sourcePixelsHash=source_pixels_hash, ddsHash=None,
                                    ddsSourcePath=None, **settings)
+                elif parsed['format'] != 'RGBA32' and texture_compression.requires_uncompressed(
+                        parsed['width'], parsed['height']):
+                    converted = texture_compression.decompress_narrow_dds(
+                        dds_bytes, parsed, shared_resources.native_tool_file('texconv.exe'))
+                    payload = dict(converted, pixelLabel=token(disk.stem or image.name),
+                                   sourcePixelsHash=hashlib.sha256(parsed['pixels']).hexdigest().upper(),
+                                   ddsHash=None, ddsSourcePath=None, **settings)
                 else:
                     dds_hash = hashlib.sha256(dds_bytes).hexdigest().upper()
+                    dds_source = disk
+                    if not dds_source.is_file():
+                        dds_source = Path(temporary) / 'dds-passthrough' / (dds_hash + '.dds')
+                        dds_source.parent.mkdir(parents=True, exist_ok=True)
+                        dds_source.write_bytes(dds_bytes)
                     source_pixels_hash = hashlib.sha256(parsed['pixels']).hexdigest().upper()
                     payload = dict(parsed, pixelLabel=token(disk.stem or image.name),
                                    sourcePixelsHash=source_pixels_hash, ddsHash=dds_hash,
@@ -1326,15 +1333,18 @@ def publication_inventory(root):
                 raise ValueError('Format 3 发布目标资源路径超出 Mod：' + value)
             if path.is_file():
                 files.add(path.relative_to(root).as_posix())
-    gui = {key: ini['Mod'][key] for key in ('gui_script', 'gui_key', 'gui_enabled')
-           if key in ini['Mod']}
+    script_fields = ('gui_script', 'gui_key', 'gui_enabled',
+                     'lua_script', 'lua_enabled', 'lua_scope', 'lua_priority')
+    scripts = {key: ini['Mod'][key] for key in script_fields if key in ini['Mod']}
+    lua_sections = {section: dict(ini[section]) for section in ini.sections()
+                    if section.startswith(('LuaKey', 'LuaScript'))}
     return dict(format=3, modId=ini['Mod']['id'], modType=mod_type, _files=files,
-                _gui=gui)
+                _scripts=scripts, _lua_sections=lua_sections)
 
 
-def preserve_custom_gui(marker, gui):
-    """Keep hand-authored GUI settings when republishing generated resources."""
-    if not gui:
+def preserve_lua_declarations(marker, scripts, lua_sections):
+    """Keep hand-authored Lua entries when republishing generated resources."""
+    if not scripts and not lua_sections:
         return
     text = marker.read_text(encoding='utf-8-sig')
     start = re.search(r'^\[Mod\][ \t]*\n', text, re.M)
@@ -1343,11 +1353,16 @@ def preserve_custom_gui(marker, gui):
     match = re.search(r'^\[', text[start.end():], re.M)
     end = start.end() + match.start() if match else len(text)
     section = text[start.end():end]
-    fields = ''.join(f'{key}={value}\n' for key, value in gui.items()
+    fields = ''.join(f'{key}={value}\n' for key, value in scripts.items()
                      if not re.search(rf'^[ \t]*{key}[ \t]*=', section, re.M))
-    if fields:
-        marker.write_text(text[:start.end()] + fields + text[start.end():],
-                          encoding='utf-8', newline='\n')
+    existing = set(re.findall(r'^\[([^\]]+)\]', text, re.M))
+    keys = ''.join(f'\n[{name}]\n' + ''.join(f'{key}={value}\n' for key, value in values.items())
+                   for name, values in lua_sections.items() if name not in existing)
+    if fields or keys:
+        text = text[:start.end()] + fields + text[start.end():]
+        if keys:
+            text = text.rstrip('\n') + '\n' + keys
+        marker.write_text(text, encoding='utf-8', newline='\n')
 
 
 def publish(staging, destination, reader, previous=None, candidate=None):
@@ -1356,8 +1371,9 @@ def publish(staging, destination, reader, previous=None, candidate=None):
     if previous is None:
         previous = publication_inventory(destination)
     if candidate is None:candidate = reader(staging)
-    if previous and previous.get('_gui') and previous['modId'] == candidate.get('modId'):
-        preserve_custom_gui(staging/'mod.ini', previous.get('_gui'))
+    if previous and previous['modId'] == candidate.get('modId'):
+        preserve_lua_declarations(staging/'mod.ini', previous.get('_scripts', {}),
+                                  previous.get('_lua_sections', {}))
     for name in candidate['_files']:
         if destination not in (destination / name).resolve().parents:
             raise ValueError('导出资源路径超出输出目录：' + name)

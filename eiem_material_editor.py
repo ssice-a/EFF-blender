@@ -742,6 +742,20 @@ def _draw_texture_transforms(layout, material, slot, heading=''):
         _draw_uv_pair(layout, material.eiem_editor_values[key], field, label)
 
 
+def _draw_texture_transforms_section(layout, material, slots):
+    slots = [slot for slot in slots
+             if any(key in material and _matches(material, key) for key in _texture_transform_keys(slot))]
+    if not slots:
+        return
+    box = layout.box()
+    expanded = material.eiem_editor_uv_expanded or bool(material.eiem_editor_search.strip())
+    box.prop(material, 'eiem_editor_uv_expanded', text='贴图 UV 缩放与固定偏移',
+             icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
+    if expanded:
+        for slot in slots:
+            _draw_texture_transforms(box, material, slot, heading=features.label('eiem_texture.' + slot))
+
+
 def context_material(context, material_name=''):
     if material_name:
         return bpy.data.materials.get(material_name)
@@ -838,14 +852,9 @@ def _draw_raw(layout, material):
         for key in keys:
             if key not in switches:
                 draw_value(box, material, key)
-    transforms = layout.box()
-    transforms.prop(material, 'eiem_editor_uv_expanded', text='贴图 UV 缩放与固定偏移',
-                    icon='TRIA_DOWN' if material.eiem_editor_uv_expanded else 'TRIA_RIGHT', emboss=False)
-    if material.eiem_editor_uv_expanded:
-        for name in texture_slots(material):
-            if not str(material.get('eiem_texture.' + name, '')).strip():
-                continue
-            _draw_texture_transforms(transforms, material, name, heading=name)
+    _draw_texture_transforms_section(layout, material, (
+        name for name in texture_slots(material) if str(material.get('eiem_texture.' + name, '')).strip()
+    ))
 
 
 def _draw_info(layout, material):
@@ -876,15 +885,11 @@ def _draw_texture(layout, material, slot):
     op.material_name = material.name
 
 
-def _draw_textures(layout, material, items):
+def _draw_textures(layout, material, slots):
     box = layout.box()
     box.label(text='贴图')
-    feature_slots = {slot for item in items for slot in item['slots']}
-    for slot in features.visible_texture_slots(material, items):
+    for slot in slots:
         _draw_texture(box, material, slot)
-        if slot not in feature_slots:
-            heading = features.label('eiem_texture.' + slot) if not _matches(material, 'eiem_texture.' + slot) else ''
-            _draw_texture_transforms(box, material, slot, heading=heading)
     box.operator('eiem.material_texture_add', icon='ADD').material_name = material.name
 
 
@@ -1030,12 +1035,15 @@ def draw(layout, material):
     else:
         _, _, items, ownership = _material_structure(material)
         profile_name = features.profile(material)
-        _draw_textures(layout, material, items)
+        slots = features.visible_texture_slots(material, items)
+        _draw_textures(layout, material, slots)
         _draw_surface(layout, material, ownership)
         for item in items:
             if not item['parent']:
                 _draw_feature(layout, material, item, ownership, items, profile_name)
         _draw_remaining(layout, material, ownership)
+        feature_slots = {slot for item in items for slot in item['slots']}
+        _draw_texture_transforms_section(layout, material, (slot for slot in slots if slot not in feature_slots))
     _draw_info(layout, material)
     if getattr(material,'eff_effect_author',None):
         from . import eiem_effect_material

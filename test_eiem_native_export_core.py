@@ -197,9 +197,10 @@ class NativeExportCoreTests(unittest.TestCase):
 
     def setUp(self):
         def compress(pixels, width, height, mipmaps, source_format, color_space, texconv, flip_y=False):
-            target = exporter.texture_compression.target_format(source_format, color_space)
+            target = exporter.texture_compression.target_format(source_format, color_space,
+                                                                 width=width, height=height)
             mips = max(width, height).bit_length() if mipmaps else 1
-            size = exporter.texture_compression._mip_extent(width, height, mips, target['block_bytes'])
+            size = exporter.texture_compression._mip_extent(width, height, mips, target)
             seed = hashlib.sha256(bytes(pixels) + target['name'].encode()).digest()
             payload = (seed * ((size + len(seed) - 1) // len(seed)))[:size]
             return dict(pixels=payload, format=target['name'], formatId=target['unity'],
@@ -420,6 +421,51 @@ class NativeExportCoreTests(unittest.TestCase):
         self.assertEqual(textures[texture_id]['format'], 'BC7')
         self.assertEqual(texture_inputs[texture_id]['dds_path'], dds_path)
         self.assertEqual(texture_inputs[texture_id]['dds_hash'], hashlib.sha256(raw_dds).hexdigest().upper())
+
+    def test_previous_narrow_bc_dds_is_republished_as_rgba_with_its_mips(self):
+        raw_dds = dds_bc7(256, 1, bytes(2064), mip_count=9)
+        rgba = bytes((128, 64, 32, 255)) * 511
+        native = dict(details=dict(textures=[dict(property='_DiffRampMap', pointer=dict(
+            isNull=False, identity='ramp'))]), native=dict(typeHash='12' * 16))
+        source = source_stub(native, [dict(identity='ramp', logicalPath='assets/ramp', name='Ramp',
+                                           details=dict(colorSpace=0))])
+        addon = SimpleNamespace(image_absolute_path=lambda image: image.filepath,
+            material_override_payload=lambda *args, **kwargs:
+                (['texture._DiffRampMap=slot'], None))
+
+        def convert(command, **_kwargs):
+            source_path = Path(command[-1])
+            self.assertEqual(source_path.read_bytes(), raw_dds)
+            self.assertIn('R8G8B8A8_UNORM', command)
+            self.assertEqual(command[command.index('-m') + 1], '9')
+            output = Path(command[command.index('-o') + 1]) / source_path.name
+            output.write_bytes(dds_bc7(256, 1, rgba, mip_count=9, dxgi=28))
+            return SimpleNamespace(returncode=0, stderr='', stdout='')
+
+        with tempfile.TemporaryDirectory() as folder:
+            dds_path = Path(folder) / 'ramp.dds'
+            dds_path.write_bytes(raw_dds)
+            image = Material('Ramp', {'eiem_linear': 'true'})
+            image.filepath = str(dds_path)
+            material = Material('Cloth', {'eiem_source': 'assets/cloth', 'eiem_name': 'Cloth'})
+            textures, texture_inputs = {}, {}
+            with patch.object(exporter.texture_compression.subprocess, 'run', side_effect=convert) as run:
+                record = exporter.collect_material(addon, source, material, {'slot': image},
+                    textures, folder, None, texture_only=True, texture_inputs=texture_inputs)
+            run.assert_called_once()
+            self.texture_compressor_mock.assert_not_called()
+            texture_id = record['textureEdits'][0]['texture']
+            self.assertEqual(texture_inputs[texture_id], {})
+            self.assertEqual(dds_path.read_bytes(), raw_dds)
+
+            root = Path(folder) / 'published'
+            root.mkdir()
+            format3 = exporter.pack_modules()[0]['author_format3']
+            format3.write_format3_directory(root, 'RampSmoke', [], {}, list(textures.values()), [], [], [], [])
+            published = next((root / 'textures').glob('*.dds')).read_bytes()
+            parsed = exporter.texture_compression.parse_source_dds(published)
+            self.assertEqual((parsed['width'], parsed['height'], parsed['mipCount'],
+                              parsed['formatId'], parsed['pixels']), (256, 1, 9, 4, rgba))
 
     def test_png_author_image_is_compressed_and_published_as_dds(self):
         from PIL import Image
@@ -1442,7 +1488,7 @@ class NativeExportCoreTests(unittest.TestCase):
             addon = SimpleNamespace(
                 image_absolute_path=lambda owner: owner.filepath,
                 write_texture=lambda output, owner: Image.new(
-                    'RGBA', (2, 2), (17, 33, 65, 255)).save(output),
+                    'RGBA', (4, 4), (17, 33, 65, 255)).save(output),
                 material_override_payload=lambda *args, **kwargs: (
                     ['texture._BaseMap=slot'], None))
             texture = dict(identity='source-texture', logicalPath='assets/body_d', name='Body_D',
@@ -1460,12 +1506,12 @@ class NativeExportCoreTests(unittest.TestCase):
                 texture_only=True)
 
             exported = textures[record['textureEdits'][0]['texture']]
-            self.assertEqual(exported['width'], 2)
-            self.assertEqual(exported['height'], 2)
+            self.assertEqual(exported['width'], 4)
+            self.assertEqual(exported['height'], 4)
             self.assertIsNone(exported['ddsHash'])
             self.assertIsNone(exported['ddsSourcePath'])
             self.assertEqual(self.texture_compressor_mock.call_args.args[0],
-                             bytes((17, 33, 65, 255)) * 4)
+                             bytes((17, 33, 65, 255)) * 16)
             self.assertEqual(self.texture_compressor_mock.call_args.args[4], 'BC7',
                              'painting a DDS must retain its own encoding, not the slot template format')
             self.assertEqual(exported['format'], 'BC7')
@@ -1505,7 +1551,7 @@ class NativeExportCoreTests(unittest.TestCase):
         self.assertIn('effect_native', modules)
         self.assertNotIn('runtime_controls', modules)
 
-    def test_format3_publish_preserves_custom_gui(self):
+    def test_format3_publish_preserves_lua_declarations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'mod'
             staging = Path(directory) / 'staging'
@@ -1513,18 +1559,32 @@ class NativeExportCoreTests(unittest.TestCase):
             staging.mkdir()
             original = '[Mod]\nformat=3\nid=Example\n'
             (root/'mod.ini').write_text(original + 'gui_script=ui/panel.lua\n'
-                                        'gui_key=F8\ngui_enabled=0\n', encoding='utf-8')
+                                        'gui_key=F8\ngui_enabled=0\n'
+                                        'lua_script=logic.lua\nlua_enabled=1\n'
+                                        'lua_scope=global\nlua_priority=10\n'
+                                        '\n[LuaKeyOutfit]\nkey=F7\naction=outfit\ntrigger=release\n'
+                                        '\n[LuaScriptExtra]\npath=extra.lua\nscope=mod\n'
+                                        '\n[LuaKeyExtra]\nkey=F6\naction=extra\nscript=LuaScriptExtra\n',
+                                        encoding='utf-8')
             (root/'ui').mkdir()
             (root/'ui/panel.lua').write_bytes(b'return function() end')
             (root/'ui/card.png').write_bytes(b'image')
+            (root/'logic.lua').write_bytes(b'return {actions={outfit=function() end}}')
+            (root/'extra.lua').write_bytes(b'return {actions={extra=function() end}}')
             (staging/'mod.ini').write_text(original + '\n[Constants]\n$mode=1\n', encoding='utf-8')
             reader = exporter.pack_modules()[0]['author_format3'].read_format3_directory
             exporter.publish(staging, root, reader)
             ini = (root/'mod.ini').read_text(encoding='utf-8')
             self.assertIn('gui_script=ui/panel.lua\ngui_key=F8\ngui_enabled=0\n', ini)
+            self.assertIn('lua_script=logic.lua\nlua_enabled=1\nlua_scope=global\nlua_priority=10\n', ini)
+            self.assertIn('[LuaKeyOutfit]\nkey=F7\naction=outfit\ntrigger=release\n', ini)
+            self.assertIn('[LuaScriptExtra]\npath=extra.lua\nscope=mod\n', ini)
+            self.assertIn('[LuaKeyExtra]\nkey=F6\naction=extra\nscript=LuaScriptExtra\n', ini)
             self.assertIn('$mode=1', ini)
             self.assertEqual((root/'ui/panel.lua').read_bytes(), b'return function() end')
             self.assertEqual((root/'ui/card.png').read_bytes(), b'image')
+            self.assertEqual((root/'logic.lua').read_bytes(), b'return {actions={outfit=function() end}}')
+            self.assertEqual((root/'extra.lua').read_bytes(), b'return {actions={extra=function() end}}')
 
     @unittest.skip('Format 2 package publication belongs to Mod Manager')
     def test_parent_export_preserves_nested_mods(self):

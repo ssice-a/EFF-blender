@@ -62,6 +62,23 @@ class TextureCompressionTests(unittest.TestCase):
         self.assertEqual((linear['unity'], linear['dxgi'], linear['dxgi_id']),
                          (25, 'BC7_UNORM', 98))
 
+    def test_one_row_ramp_keeps_dimensions_and_mips_as_rgba(self):
+        commands = []
+        decoded = bytes((128, 64, 32, 255)) * 511
+
+        def fake_texconv(command, **_kwargs):
+            commands.append(command)
+            output = Path(command[command.index('-o') + 1]) / 'source.dds'
+            output.write_bytes(dds_fixture(256, 1, 9, 28, decoded))
+            return SimpleNamespace(returncode=0, stderr='', stdout='')
+
+        with patch('eiem_texture_compression.subprocess.run', side_effect=fake_texconv):
+            result = compress_rgba(decoded[:1024], 256, 1, True, 'BC7', 0,
+                                   'texconv.exe', flip_y=False)
+        self.assertIn('R8G8B8A8_UNORM', commands[0])
+        self.assertEqual((result['width'], result['height'], result['mipCount'],
+                          result['formatId'], result['pixels']), (256, 1, 9, 4, decoded))
+
     def test_compression_marks_srgb_png_input_only_for_srgb_output(self):
         commands = []
 
@@ -69,12 +86,12 @@ class TextureCompressionTests(unittest.TestCase):
             commands.append(command)
             output = Path(command[command.index('-o') + 1]) / 'source.dds'
             dxgi = 99 if 'BC7_UNORM_SRGB' in command else 98
-            output.write_bytes(dds_fixture(2, 2, 1, dxgi, bytes(16)))
+            output.write_bytes(dds_fixture(4, 4, 1, dxgi, bytes(16)))
             return SimpleNamespace(returncode=0, stderr='', stdout='')
 
         with patch('eiem_texture_compression.subprocess.run', side_effect=fake_texconv):
             for color_space in (1, 0):
-                compress_rgba(bytes((128, 64, 32, 255)) * 4, 2, 2, False,
+                compress_rgba(bytes((128, 64, 32, 255)) * 16, 4, 4, False,
                               'RGBA32', color_space, 'texconv.exe', flip_y=False)
 
         self.assertIn('--srgb-in', commands[0])
@@ -93,7 +110,7 @@ class TextureCompressionTests(unittest.TestCase):
             with Image.open(source) as image:
                 observed.append(image.convert('RGBA').tobytes())
             output = Path(command[command.index('-o') + 1]) / 'source.dds'
-            output.write_bytes(dds_fixture(1, 2, 1, 98, bytes(16)))
+            output.write_bytes(dds_fixture(1, 2, 1, 28, bytes(8)))
             return SimpleNamespace(returncode=0, stderr='', stdout='')
 
         with patch('eiem_texture_compression.subprocess.run', side_effect=fake_texconv):
@@ -111,11 +128,11 @@ class TextureCompressionTests(unittest.TestCase):
         def fake_texconv(command, **_kwargs):
             commands.append(command)
             output = Path(command[command.index('-o') + 1]) / 'source.dds'
-            output.write_bytes(dds_fixture(2, 2, 1, 83, bytes(16)))
+            output.write_bytes(dds_fixture(4, 4, 1, 83, bytes(16)))
             return SimpleNamespace(returncode=0, stderr='', stdout='')
 
         with patch('eiem_texture_compression.subprocess.run', side_effect=fake_texconv):
-            compress_rgba(bytes((128, 64, 32, 255)) * 4, 2, 2, False,
+            compress_rgba(bytes((128, 64, 32, 255)) * 16, 4, 4, False,
                           'BC5', 0, 'texconv.exe', flip_y=False)
 
         self.assertNotIn('-bc', commands[0])

@@ -330,10 +330,15 @@ try:
         assert ('eiem_float._MainUVSet','choice') in fields
         assert ('eiem_texture_offset._MainTex','uv_offset') in fields, 'main UV offset was buried in secondary parameters'
         assert ('UV 固定偏移','LEFT') in labels
+        assert ('eiem_texture_scale._UnknownSourceTex','uv_scale') not in fields, 'standalone UV controls should be collapsed'
+        effect.eiem_editor_uv_expanded = True
+        fields=[];editor.draw(Layout(fields),effect)
         assert ('eiem_texture_scale._UnknownSourceTex','uv_scale') in fields, 'standalone texture lost its scale'
+        effect.eiem_editor_uv_expanded = False
         effect.eiem_editor_search = '固定偏移'
         fields=[];editor.draw(Layout(fields),effect)
         assert ('eiem_texture_offset._MainTex','uv_offset') in fields
+        assert ('eiem_texture_offset._UnknownSourceTex','uv_offset') in fields, 'search hid a standalone UV offset'
         assert ('eiem_texture_offset._BlendTex','uv_offset') not in fields, 'search exposed an inactive layer'
         effect.eiem_editor_search = ''
         offset = effect.eiem_editor_values['eiem_texture_offset._MainTex']
@@ -371,9 +376,8 @@ try:
         assert ('eiem_float._MainTexUVRotate','scalar') in fields, 'static angle must remain available in secondary parameters'
         editor._row(effect,'eiem_float._UseBlend').boolean=False
         texture_fields=[]
-        editor._draw_texture(Layout(texture_fields),effect,'_BlendTex')
-        assert ('eiem_texture._BlendTex','text') in texture_fields
-        assert not any(name in ('uv_expanded','uv_spin_enabled','vector2') for _,name in texture_fields), 'texture row must contain only its path and picker'
+        editor._draw_textures(Layout(texture_fields),effect,('_MainTex','_UnknownSourceTex'))
+        assert texture_fields == [('eiem_texture._MainTex','text'), ('eiem_texture._UnknownSourceTex','text')], 'texture section must contain only paths and pickers'
         assert not effect.eiem_material_animations, 'editing native UV controls must not create a material animation'
         # Structure cache must follow external key/profile changes and RNA repair.
         keys,_=editor._schema(effect)

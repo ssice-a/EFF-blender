@@ -7,21 +7,29 @@ import tempfile
 
 
 UNITY_FORMATS = {
-    'RGBA32': dict(unity=4, block_bytes=4),
-    'BC5': dict(unity=27, dxgi='BC5_UNORM', dxgi_id=83, block_bytes=16),
-    'BC7': dict(unity=25, dxgi='BC7_UNORM', dxgi_id=98, block_bytes=16),
+    'RGBA32': dict(unity=4, dxgi='R8G8B8A8_UNORM', dxgi_id=28, block_bytes=4, block_size=1),
+    'BC5': dict(unity=27, dxgi='BC5_UNORM', dxgi_id=83, block_bytes=16, block_size=4),
+    'BC7': dict(unity=25, dxgi='BC7_UNORM', dxgi_id=98, block_bytes=16, block_size=4),
 }
 
 
-def target_format(source_format, color_space):
-    """Retain BC5 normals; use BC7 for all other author images."""
+def requires_uncompressed(width, height):
+    # Endfield can crash loading a BC texture whose base level is smaller than
+    # a 4x4 block on either axis. Smaller levels within a normal mip chain are valid.
+    return min(width, height) < 4
+
+
+def target_format(source_format, color_space, *, width=4, height=4):
+    """Use uncompressed pixels when the base image is smaller than a BC block."""
     if color_space not in (0, 1):
         raise ValueError('来源贴图缺少有效的 sRGB/Linear 元数据')
     text = str(source_format).upper()
     name = 'BC5' if text in ('BC5', '27') else 'BC7'
+    if requires_uncompressed(width, height):
+        name = 'RGBA32'
     result = dict(UNITY_FORMATS[name])
-    if name == 'BC7' and color_space == 1:
-        result.update(dxgi='BC7_UNORM_SRGB', dxgi_id=99)
+    if color_space == 1 and name != 'BC5':
+        result.update(dxgi=result['dxgi'] + '_SRGB', dxgi_id=result['dxgi_id'] + 1)
     result['name'] = name
     return result
 
@@ -47,10 +55,13 @@ def texture_metadata(resource, _values=None):
     raise ValueError('作者 Texture 格式元数据无效')
 
 
-def _mip_extent(width, height, count, block_bytes):
+def _mip_extent(width, height, count, target):
+    block_size = target['block_size']
     total = 0
     for _ in range(count):
-        total += max(1, (width + 3) // 4) * max(1, (height + 3) // 4) * block_bytes
+        columns = (width + block_size - 1) // block_size
+        rows = (height + block_size - 1) // block_size
+        total += columns * rows * target['block_bytes']
         width, height = max(1, width // 2), max(1, height // 2)
     return total
 
@@ -94,12 +105,7 @@ def parse_source_dds(data):
         raise ValueError('DDS 尺寸无效')
     if not 0 < mips <= max(width, height).bit_length():
         raise ValueError('DDS mip 数量无效')
-    if format_id == 4:
-        expected = sum(max(1, width >> i) * max(1, height >> i) * 4 for i in range(mips))
-    else:
-        expected = sum(max(1, (max(1, width >> i) + 3) // 4) *
-                       max(1, (max(1, height >> i) + 3) // 4) * 16
-                       for i in range(mips))
+    expected = _mip_extent(width, height, mips, UNITY_FORMATS[format_name])
     if offset + expected != len(data):
         raise ValueError('DDS mip 数据长度无效')
     return dict(width=width, height=height, mipCount=mips, format=format_name,
@@ -120,21 +126,48 @@ def unpack_dds(data, width, height, mip_count, target):
             or misc_flags2 not in (0, 1, 2, 3, 4)):
         raise ValueError('texconv DDS 元数据与目标 Texture2D 不一致')
     payload = data[148:]
-    expected = _mip_extent(width, height, mip_count, target['block_bytes'])
+    expected = _mip_extent(width, height, mip_count, target)
     if len(payload) != expected:
         raise ValueError('texconv DDS mip 数据长度不正确')
     return payload
 
 
+def _convert_dds(texconv, source, output, mip_count, target, options=()):
+    command = [str(Path(texconv)), '-nologo', '-y', '-dx10', '-f', target['dxgi'],
+               '-m', str(mip_count), *options, '-o', str(output), str(source)]
+    result = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300)
+    dds = output / (source.stem + '.dds')
+    if result.returncode or not dds.is_file():
+        detail = (result.stderr or result.stdout or 'texconv 未生成输出').strip()
+        raise RuntimeError('DDS 转换失败：' + detail[-2000:])
+    return dds.read_bytes()
+
+
+def decompress_narrow_dds(data, layout, texconv):
+    """Decode previously exported narrow BC textures with their existing mip chain."""
+    width, height, mips = (layout[key] for key in ('width', 'height', 'mipCount'))
+    srgb = data[84:88] == b'DX10' and struct.unpack_from('<I', data, 128)[0] == 99
+    target = target_format(layout['format'], int(srgb), width=width, height=height)
+    with tempfile.TemporaryDirectory(prefix='eff-texture-rgba-') as temporary:
+        root = Path(temporary)
+        source = root / 'source.dds'
+        source.write_bytes(data)
+        output = root / 'rgba'
+        output.mkdir()
+        converted = _convert_dds(texconv, source, output, mips, target)
+    return dict(layout, pixels=unpack_dds(converted, width, height, mips, target),
+                format=target['name'], formatId=target['unity'])
+
+
 def compress_rgba(pixels, width, height, mipmaps, source_format, color_space,
                   texconv, *, flip_y):
-    """Compress RGBA bytes to native BCn rows; callers must declare input row order."""
+    """Encode native DDS mip data; callers must declare input row order."""
     from PIL import Image
 
     if (type(width) is not int or type(height) is not int or width <= 0 or height <= 0
             or width > 16384 or height > 16384 or len(pixels) != width * height * 4):
         raise ValueError('贴图像素长度或尺寸无效')
-    target = target_format(source_format, color_space)
+    target = target_format(source_format, color_space, width=width, height=height)
     image = Image.frombytes('RGBA', (width, height), bytes(pixels))
     if flip_y:
         image = image.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
@@ -143,18 +176,12 @@ def compress_rgba(pixels, width, height, mipmaps, source_format, color_space,
         root = Path(temporary)
         source = root / 'source.png'
         image.save(source, format='PNG', optimize=False)
-        command = [str(Path(texconv)), '-nologo', '-y', '-dx10', '-f', target['dxgi'],
-                   '-m', str(mip_count), '-if', 'BOX']
+        options = ['-if', 'BOX']
         if target['name'] == 'BC7':
-            command.extend(('-bc', 'q'))
+            options.extend(('-bc', 'q'))
         if target['dxgi'].endswith('_SRGB'):
-            command.append('--srgb-in')
-        command.extend(('-o', str(root), str(source)))
-        result = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300)
-        output = root / 'source.dds'
-        if result.returncode or not output.is_file():
-            detail = (result.stderr or result.stdout or 'texconv 未生成输出').strip()
-            raise RuntimeError('DDS 压缩失败：' + detail[-2000:])
-        payload = unpack_dds(output.read_bytes(), width, height, mip_count, target)
+            options.append('--srgb-in')
+        converted = _convert_dds(texconv, source, root, mip_count, target, options)
+        payload = unpack_dds(converted, width, height, mip_count, target)
     return dict(pixels=payload, format=target['name'], formatId=target['unity'],
                 width=width, height=height, mipCount=mip_count)
