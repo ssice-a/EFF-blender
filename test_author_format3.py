@@ -1,4 +1,5 @@
 """Format-3 publication validation tests."""
+import configparser
 import hashlib
 import io
 import json
@@ -287,6 +288,21 @@ class Format3PublicationTests(unittest.TestCase):
         self.assertNotIn('path', row)
         self.assertFalse(list((output / 'textures').glob('*.effres')))
         self.assertEqual((output / row['dds']).read_bytes()[148:], bytes(16))
+
+    def test_rule_references_follow_legacy_part_and_animation_aliases(self):
+        ini = configparser.ConfigParser(interpolation=None)
+        ini['PartCoat_0123456789ab'] = {'visible': '1'}
+        ini['AnimationEntry_abcdef012345'] = {}
+        translate, _ = author_format3._readable_public_ini(self.root, ini)
+        source = ('[RuleOpacity]\ntarget=PartCoat_0123456789ab.material_slots[0]\n'
+                  'do=target.color._BaseColor.a = $opacity\n[RulePlay]\non=key.press(F7)\n'
+                  'do=play Entry_abcdef012345\n[ActionStop]\ncode=\n    stop Entry_abcdef012345\n')
+        self.assertIn('PartCoat', ini)
+        self.assertIn('AnimationEntry', ini)
+        translated = translate(source)
+        self.assertIn('target=PartCoat.material_slots[0]', translated)
+        self.assertIn('do=play Entry\n', translated)
+        self.assertIn('    stop Entry\n', translated)
 
     def test_meshes_share_and_select_distinct_author_skeletons(self):
         output = self.root / "multi-skeleton"

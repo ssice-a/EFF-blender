@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import types
 from pathlib import Path
 import sys
@@ -85,6 +86,44 @@ def addon_function(name, namespace, path=ADDON):
 
 
 class NativeExportCoreTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'uses the AnimeStudio source mutex')
+    def test_mixed_export_builds_effects_before_locking_their_source(self):
+        from tools.nativepack import author_source
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory).resolve() / 'shared-source'
+            effect = SimpleNamespace(state={'source': str(source)})
+            root = object()
+
+            def child_can_lock_source():
+                child = subprocess.run([sys.executable, '-c', '\n'.join((
+                    'import sys',
+                    'from tools.nativepack.author_source import source_read_lock',
+                    'try:',
+                    '    with source_read_lock(sys.argv[1]): pass',
+                    'except ValueError:',
+                    '    sys.exit(42)',
+                )), str(source)], cwd=ROOT, check=False)
+                self.assertIn(child.returncode, (0, 42))
+                return child.returncode == 0
+
+            def build_effects(scopes):
+                self.assertEqual(scopes, [root])
+                self.assertTrue(child_can_lock_source(), 'effect compiler cannot acquire its source')
+                return [(root, SimpleNamespace(portable_payload=effect.state))]
+
+            def publish_under_lock(*args, **kwargs):
+                self.assertEqual([item[0] for item in kwargs['effect_builds']], [root])
+                self.assertFalse(child_can_lock_source(), 'author package is unprotected')
+                return 'published'
+
+            addon = SimpleNamespace(effect_editor=SimpleNamespace(build_attachments=build_effects))
+            with (patch.object(exporter, 'baseline_for', return_value=source),
+                  patch.object(exporter, 'pack_modules', return_value=({'author_source': author_source}, None)),
+                  patch.object(exporter, '_export_native_package', side_effect=publish_under_lock)):
+                self.assertEqual(exporter.export_native_package(
+                    addon, Path(directory) / 'output', [], effect_roots=[root]), 'published')
+
     def test_material_split_compacts_vertex_streams_and_preserves_shape_channels(self):
         count = 7
         def stream(width):
@@ -1551,7 +1590,7 @@ class NativeExportCoreTests(unittest.TestCase):
         self.assertIn('effect_native', modules)
         self.assertNotIn('runtime_controls', modules)
 
-    def test_format3_publish_preserves_lua_declarations(self):
+    def test_format3_publish_preserves_panel_and_drops_retired_logic_declarations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'mod'
             staging = Path(directory) / 'staging'
@@ -1576,11 +1615,9 @@ class NativeExportCoreTests(unittest.TestCase):
             exporter.publish(staging, root, reader)
             ini = (root/'mod.ini').read_text(encoding='utf-8')
             self.assertIn('gui_script=ui/panel.lua\ngui_key=F8\ngui_enabled=0\n', ini)
-            self.assertIn('lua_script=logic.lua\nlua_enabled=1\nlua_scope=global\nlua_priority=10\n', ini)
-            self.assertIn('[LuaKeyOutfit]\nkey=F7\naction=outfit\ntrigger=release\n', ini)
-            self.assertIn('[LuaScriptExtra]\npath=extra.lua\nscope=mod\n', ini)
-            self.assertIn('[LuaKeyExtra]\nkey=F6\naction=extra\nscript=LuaScriptExtra\n', ini)
+            self.assertNotRegex(ini, r'(?m)^(?:lua_|\[Lua(?:Key|Script))')
             self.assertIn('$mode=1', ini)
+            self.assertEqual(reader(root)['modId'], 'Example')
             self.assertEqual((root/'ui/panel.lua').read_bytes(), b'return function() end')
             self.assertEqual((root/'ui/card.png').read_bytes(), b'image')
             self.assertEqual((root/'logic.lua').read_bytes(), b'return {actions={outfit=function() end}}')

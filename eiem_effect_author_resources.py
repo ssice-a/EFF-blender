@@ -75,6 +75,17 @@ def _material_values(data):
     return values
 
 
+def _inherits_game_shader(binding, imported, source_prefab):
+    """A sparse EFFMAT inherits the source Material's Shader unchanged."""
+    donor = imported.get('sourcePrefab') or source_prefab
+    if not donor or str(binding.get('sourcePrefab', '')).casefold() != donor.casefold():
+        return False
+    return any(r['field'] == '$.m_Shader' and
+               r['path'].casefold() == binding['path'].casefold() and
+               r.get('asset', '') == binding.get('asset', '')
+               for r in imported.get('bindings', []))
+
+
 def externalize(edit, payload):
     """Return compiler logic and ordinary resource records; leave payload intact."""
     compiled = copy.deepcopy(payload)
@@ -84,19 +95,25 @@ def externalize(edit, payload):
     overrides = {r['identity']: r for r in payload.get('objects', [])}
     owned = {i for i in additions if view.objects[i]['classId'] in KINDS}
     owned.update(i for i in overrides if view.objects[i]['classId'] in KINDS)
-    # A source variant can explicitly contain a different shader than the
-    # game Material at the recorded logical path. EFFMAT edits inherit that
-    # path's shader, so keep these Materials in the compiled effect.
+    game_refs = {(r['owner'], r['field']): r for r in payload.get('gameReferences', [])}
+    # A source variant can select a different Shader than the game Material
+    # behind its logical path. Keep its settings native whether the Shader is
+    # explicitly embedded or supplied by a different logical game reference.
     embedded = set(reader.manifest.get('runtimeEmbeddedBundles', []))
     native_materials = set()
-    if embedded:
-        for identity in owned:
-            if view.objects[identity]['classId'] != 21:
-                continue
+    for identity in owned:
+        if view.objects[identity]['classId'] != 21:
+            continue
+        binding = game_refs.get((identity, '$.m_Shader'))
+        if binding and not _inherits_game_shader(
+                binding, additions.get(identity, {}).get('sourceMaterial', {}),
+                reader.manifest.get('prefab', '')):
+            native_materials.add(identity)
+        elif embedded:
             shader = resource_set.target(view, identity, view.value(identity).get('m_Shader', {}))
             if shader and view.objects[shader].get('sourceBundle') in embedded:
                 native_materials.add(identity)
-        owned.difference_update(native_materials)
+    owned.difference_update(native_materials)
     resources = dict(materials={}, textures=[], meshes=[], bindings=[])
     if not owned:
         return compiled, resources
@@ -119,7 +136,6 @@ def externalize(edit, payload):
         ids[identity] = _name(KINDS[spec['classId']], tree(identity)['m_Name'].data, occupied)
         resources['bindings'].append(dict(identity=identity, resource=ids[identity], type=KINDS[spec['classId']]))
 
-    game_refs = {(r['owner'], r['field']): r for r in payload.get('gameReferences', [])}
     logical_textures = {}
 
     def game_texture(binding):

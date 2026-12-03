@@ -46,6 +46,20 @@ for cycle in range(3):
     assert bpy.ops.eiem.export_package.get_rna_type() is not None
     assert bpy.ops.eiem.export_package.get_rna_type().properties['package_directory'].is_skip_save
     assert bpy.ops.eiem.export_update.get_rna_type() is not None
+    keyconfigs = bpy.context.window_manager.keyconfigs
+    keyconfigs.update()
+    keymap, shortcut = module.eiem_blender_addon._export_shortcut(bpy.context)
+    assert keymap == keyconfigs.user.keymaps['Object Mode']
+    assert shortcut is not None and shortcut.active
+    assert (shortcut.type, shortcut.value, shortcut.shift, shortcut.ctrl, shortcut.alt) == (
+        'E', 'PRESS', True, False, False)
+    shortcut.type = 'F6'
+    shortcut.active = False
+    keyconfigs.update()
+    keymap, shortcut = module.eiem_blender_addon._export_shortcut(bpy.context)
+    assert shortcut.type == 'F6' and not shortcut.active and shortcut.is_user_modified
+    keymap.restore_item_to_default(shortcut)
+    keyconfigs.update()
     assert hasattr(bpy.types.Scene,'eiem_export_last_directory')
     assert not hasattr(bpy.types.Scene, 'eiem_control_program_text')
     assert not hasattr(bpy.types.Collection, 'eiem_control_program_text')
@@ -161,6 +175,8 @@ for cycle in range(3):
     assert tuple(bpy.data.objects) == scene_objects
 
     addon_utils.disable(module_name, default_set=False)
+    keyconfigs.update()
+    assert module.eiem_blender_addon._export_shortcut(bpy.context)[1] is None
     assert export_tracker not in bpy.app.handlers.depsgraph_update_post
     assert load_reset not in bpy.app.handlers.load_post
     assert not callbacks(bpy.types.TOPBAR_MT_file_import)

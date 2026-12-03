@@ -565,5 +565,21 @@ class EffectSourceProjectionTests(unittest.TestCase):
             eiem_format.encode_format3_effect_author(self.source,self.workspace,{},self.edit)
 
 
+class EffectMaterialShaderTests(unittest.TestCase):
+    def test_material_inherits_only_its_recorded_game_shader(self):
+        from _eiem_effect_export_tests.eiem_effect_author_resources import _inherits_game_shader
+
+        prefab = 'assets/game/original.prefab'
+        shader = dict(field='$.m_Shader', path='packages/stock.shader', asset='Stock')
+        imported = dict(sourcePrefab=prefab, bindings=[shader])
+        binding = dict(shader, sourcePrefab=prefab)
+        self.assertTrue(_inherits_game_shader(binding, imported, 'assets/game/consumer.prefab'))
+        self.assertFalse(_inherits_game_shader(dict(binding, sourcePrefab='assets/game/donor.prefab'),
+                                               imported, prefab))
+        self.assertFalse(_inherits_game_shader(dict(binding, path='packages/replacement.shader'),
+                                               imported, prefab))
+        self.assertFalse(_inherits_game_shader(binding, {}, prefab))
+
+
 if __name__ == '__main__':
     unittest.main()

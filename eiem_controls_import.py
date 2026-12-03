@@ -303,6 +303,7 @@ def restore_format3_controls(state, meshes, skeletons, skeleton_payloads,
                      if not _editable_binding(binding, state)],
         "controls": {k: v for k, v in state["controls"].items() if k not in state.get('program_bindings', ())},
         "program_source": state.get('program_source', {}),
+        "program_rule_bindings": state.get('program_rule_bindings', []),
         "visibility": visibility,
         "key_switch_enabled": state.get("key_switch_enabled", True),
     }, separators=(",", ":"))

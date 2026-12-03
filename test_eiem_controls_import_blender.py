@@ -123,16 +123,12 @@ default=0.25
 min=0
 max=1
 public=true
-[BindingGlow]
-target=material.float
-material=MaterialGlow
-property=_Glow
-value=$value * 2
-[BindingShape]
-target=shape.weight
-part=PartStable
-channel=Smile
-value=$value
+[RuleGlow]
+target=PartStable.material_slots[0]
+do=target.float._Glow = $value * 2
+[RuleShape]
+target=PartStable
+do=target.shape.Smile = $value
 [BindingVisible]
 target=part.visible
 part=PartStable
@@ -168,7 +164,7 @@ value=$value > 0
             part = dict(partId=part_id, object=obj.name, material='MaterialGlow',
                 shapeControls=addon.native_export.part_shape_controls(
                     addon.native_export.shape_controls(addon, obj, True), 'PartStable',
-                    addon.native_export.control_program_bindings(preserved['program_source'])),
+                    list(preserved['program_rule_bindings'].values())),
                 visibilityBindings=[])
             self.assertFalse(part['shapeControls'])
             materials = {'MaterialGlow': dict(id='MaterialGlow', sourcePath='assets/example/a.mat',
@@ -184,8 +180,9 @@ value=$value > 0
             again.read(root / 'mod.ini', encoding='utf-8')
             restored = author_format3.read_controls_ini(root, again)
             self.assertEqual(restored['defaults']['$value'], .25)
-            self.assertEqual(restored['parts']['PartStable']['shapes']['Smile'], '$binding_BindingShape')
+            self.assertEqual(restored['parts']['PartStable']['shapes']['Smile'], '$binding_RuleShape')
             self.assertEqual(len(restored['material_tracks']), 1)
+            self.assertEqual(restored['material_tracks']['$binding_RuleGlow']['part'], 'PartStable')
             self.assertEqual(len(restored['program_bindings']), 3)
             self.assertFalse(any(s.startswith('Control') and
                 again[s].get('variable', '').startswith('$binding_') for s in again.sections()))
@@ -422,6 +419,7 @@ variable=$value
         rig = addon.make_armature("SkeletonTest", payload, self.package_collection)
         self.rigs.append(rig)
         clip = self.state["animations"]["walk"]
+        clip["clock"] = "game"
         for path in ("Root", "Root/Tip"):
             samples = []
             for i in range(3):

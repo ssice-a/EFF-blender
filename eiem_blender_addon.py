@@ -1592,17 +1592,24 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
                     skeleton_file.write_bytes(snapshot["skeleton"])
                     skeleton_payload = read_skeleton(skeleton_file)
                 hierarchy = skeleton_hierarchy_key(skeleton_payload)
-                target_rigs = set()
-                for rule_id in rule_ids:
-                    for part in resources[rule_id].get("parts", "").split(","):
-                        mesh_id = resources.get(part.strip(), {}).get("mesh", "")
-                        skeleton_id = "Skeleton" + resources.get(mesh_id, {}).get("skeleton", "")
-                        if (skeleton_id in skeleton_payloads and
-                                skeleton_hierarchy_key(skeleton_payloads[skeleton_id]) == hierarchy):
-                            target_rigs.add(skeletons[skeleton_id])
-                if len(target_rigs) > 1:
-                    raise ValueError("Physics %s 引用了多个骨架，无法确定绑定目标" % section)
-                rig = next(iter(target_rigs), None) or armatures_by_hierarchy.get(hierarchy)
+                animation_skeleton = resources[section].get("skeleton", "")
+                if animation_skeleton:
+                    skeleton_id = "Skeleton" + animation_skeleton
+                    rig = skeletons.get(skeleton_id)
+                    if rig is None or skeleton_hierarchy_key(skeleton_payloads[skeleton_id]) != hierarchy:
+                        raise ValueError("Physics %s 的追加动画骨架与资源不一致" % section)
+                else:
+                    target_rigs = set()
+                    for rule_id in rule_ids:
+                        for part in resources[rule_id].get("parts", "").split(","):
+                            mesh_id = resources.get(part.strip(), {}).get("mesh", "")
+                            skeleton_id = "Skeleton" + resources.get(mesh_id, {}).get("skeleton", "")
+                            if (skeleton_id in skeleton_payloads and
+                                    skeleton_hierarchy_key(skeleton_payloads[skeleton_id]) == hierarchy):
+                                target_rigs.add(skeletons[skeleton_id])
+                    if len(target_rigs) > 1:
+                        raise ValueError("Physics %s 引用了多个骨架，无法确定绑定目标" % section)
+                    rig = next(iter(target_rigs), None) or armatures_by_hierarchy.get(hierarchy)
                 if rig is None:
                     rig = make_armature("Skeleton_" + section, skeleton_payload, skeleton_collection)
                     rig["eiem_author_package"] = str(Path(root).resolve())
@@ -2930,8 +2937,9 @@ def skeleton_author_nodes(obj):
     return records
 
 
-def encode_skeleton(obj):
-    records = skeleton_author_nodes(obj)
+def encode_skeleton(obj, *, records=None):
+    if records is None:
+        records = skeleton_author_nodes(obj)
     writer = Writer(); writer.raw(MAGIC_SKEL); writer.i32(2)
     writer.string(obj.get("eiem_coordinate_space", "unity-y-up-left-handed"))
     writer.i32(len(records))
@@ -4431,6 +4439,16 @@ class EFF_PT_material_switches(bpy.types.Panel):
             add.group_index = index
 
 
+def _export_shortcut(context):
+    user_keyconfig = context.window_manager.keyconfigs.user
+    keymap = user_keyconfig.keymaps.get('Object Mode') if user_keyconfig else None
+    if keymap is None:
+        return None, None
+    shortcut = next((item for item in keymap.keymap_items
+                     if item.idname == EFF_OT_export.bl_idname), None)
+    return keymap, shortcut
+
+
 class EFF_PT_switches(bpy.types.Panel):
     bl_label = '网格切换'
     bl_idname = "VIEW3D_PT_eiem_switches"
@@ -4512,6 +4530,13 @@ class EFF_PT_switches(bpy.types.Panel):
         name_row.prop(context.scene, "eiem_export_mod_name", text='Mod 文件夹名')
         layout.label(text='导出时自动创建或刷新该文件夹')
         layout.operator("eiem.export_package", text='导出所选 Mod', icon="EXPORT")
+        keymap, shortcut = _export_shortcut(context)
+        if shortcut is not None:
+            row = layout.row(align=True)
+            row.context_pointer_set('keymap', keymap)
+            row.label(text='导出快捷键')
+            row.prop(shortcut, 'active', text='')
+            row.prop(shortcut, 'type', text='', full_event=True)
         layout.operator("eiem.export_update", text='快速更新所选 Mod', icon="FILE_REFRESH")
 
 
@@ -4796,7 +4821,7 @@ class EFF_OT_import(ImportHelper, bpy.types.Operator):
 
 class EFF_OT_export(ExportHelper, bpy.types.Operator):
     bl_idname = "eiem.export_package"
-    bl_label = "Export EFF package"
+    bl_label = "EFF: Export Selected Mod"
     filename_ext = ""
     directory: StringProperty(subtype="DIR_PATH")
     dirs: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
@@ -5264,6 +5289,9 @@ classes = (
 )
 
 
+_export_keymaps = []
+
+
 def register():
     _eiem_export_load_post(None)
     if _eiem_export_dirty_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
@@ -5303,11 +5331,19 @@ def register():
         name='上次 Mod 导出目录',subtype='DIR_PATH',options={'HIDDEN'})
     bpy.types.TOPBAR_MT_file_import.append(menu_import)
     bpy.types.TOPBAR_MT_file_export.append(menu_export)
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig and not _export_keymaps:
+        keymap = keyconfig.keymaps.new(name='Object Mode', space_type='EMPTY')
+        shortcut = keymap.keymap_items.new(EFF_OT_export.bl_idname, 'E', 'PRESS', shift=True)
+        _export_keymaps.append((keymap, shortcut))
     _update_install_state.clear()
     _resume_update_install_monitor()
 
 
 def unregister():
+    for keymap, shortcut in _export_keymaps:
+        keymap.keymap_items.remove(shortcut)
+    _export_keymaps.clear()
     if bpy.app.timers.is_registered(_poll_update_install_status):
         bpy.app.timers.unregister(_poll_update_install_status)
     if _eiem_export_dirty_depsgraph_update in bpy.app.handlers.depsgraph_update_post:

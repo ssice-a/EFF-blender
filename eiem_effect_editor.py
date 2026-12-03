@@ -1335,27 +1335,32 @@ def attachment(root,part='',addon=None):
     document.require(len(toggle_keys)==len(set(toggle_keys)),'特效显隐按键不能重复')
     targets=mount_targets.lod_targets(proof,use) if cfg.all_lods else []
     return dict(id=root['eff_effect_id'],label=root.name,mode='mesh_attachment',part=part,bone=bone,autoplay=True,keys=toggle_keys,build=bpy.path.abspath(cfg.build_path),position=list(position),rotation=[rotation.x,rotation.y,rotation.z,rotation.w],scale=list(scale),targetPath=path,targetAsset=asset,bones=palette,targetPrefab=proof['prefab'],rendererPath=use['ownerPath'],lodCoverage='all' if cfg.all_lods else 'source',lodTargets=targets,lodAnchor=mount_targets.lod_anchor(proof,use,targets,bone,mesh_space=True))
-def export_attachments(meshes,parts,addon,effect_roots=()):
-    selected={addon.mesh_export_template(obj) for obj in meshes};result=[]
-    declared={part['partId'] for part in parts}
-    selections=export_selections(effect_roots,meshes,addon)
-    for selection in selections:
+def build_attachments(effect_roots):
+    builds=[]
+    for selection in export_selections(effect_roots):
         root=selection.root
         require_publishable_effect_usage(root)
+        builds.append((root,ensure_built(root,export_payload(selection))))
+    return builds
+
+
+def export_attachments(meshes,parts,addon,builds):
+    selected={addon.mesh_export_template(obj) for obj in meshes};result=[]
+    declared={part['partId'] for part in parts}
+    for root,request in builds:
         owner=root.eff_effect.owner;part=''
         if owner in selected:
             splits=list(addon.native_export.split_material(addon.native_export._cached_mesh_snapshot(addon,owner)[0]))
             pid=addon.native_export.mesh_part_id(owner.name,splits[0][0],len(splits))
             document.require(pid in declared,root.name+' 的挂载网格未包含在导出部件中')
             part='Part'+pid.removeprefix('Mesh')
-        request=ensure_built(root,export_payload(selection))
         row=attachment(root,part,addon);row['_authorEdit']=request.portable_payload
         from . import eiem_effect_author_resources
         row['_native']=effect_codec().read_native_build(request.output)
         row['_resources']=eiem_effect_author_resources.built_resources(request.resources,request.output)
         result.append(row)
     from . import eiem_effect_mounts
-    eiem_effect_mounts.assemble(export_roots(effect_roots,meshes,addon),result,addon.shape_animation,BASIS)
+    eiem_effect_mounts.assemble([root for root,_ in builds],result,addon.shape_animation,BASIS)
     return result
 
 def effect_codec():
