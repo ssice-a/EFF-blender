@@ -25,6 +25,22 @@ PRESET_DIRECTORY = Path(__file__).with_name("physics_presets")
 
 # Each field belongs to exactly one section. Curves stay next to their base.
 SECTIONS = (
+    ("ADVANCED", "代理简化", (
+        ("reductionSetting.shapeDistance", "沿布面简化距离", "FLOAT"),
+        ("reductionSetting.simpleDistance", "近点合并距离", "FLOAT"))),
+    ("DYNAMICS", "运动范围", (
+        ("motionConstraint.useMaxDistance", "限制离动画姿态的距离", "BOOL"),
+        ("motionConstraint.maxDistance", "最大偏移（游戏单位）", "CURVE"),
+        ("motionConstraint.useBackstop", "启用法线背面限制", "BOOL"),
+        ("motionConstraint.backstopRadius", "背面限制半径", "FLOAT"),
+        ("motionConstraint.backstopDistance", "背面限制距离", "CURVE"),
+        ("motionConstraint.stiffness", "运动约束强度", "FLOAT"))),
+    ("DYNAMICS", "根部弹簧", (
+        ("springConstraint.useSpring", "启用弹簧", "BOOL"),
+        ("springConstraint.springPower", "弹簧强度", "FLOAT"),
+        ("springConstraint.limitDistance", "弹簧限制距离", "FLOAT"),
+        ("springConstraint.normalLimitRatio", "法线限制比例", "FLOAT"),
+        ("springConstraint.springNoise", "弹簧扰动", "FLOAT"))),
     ("DYNAMICS", "基础动力", (
         ("gravity", "重力加速度", "FLOAT"),
         ("gravityDirection", "重力世界方向", "VECTOR"),
@@ -60,13 +76,6 @@ SECTIONS = (
         ("inertiaConstraint.localMovementSpeedLimit", "局部移动上限（单位/秒）", "LIMIT"),
         ("inertiaConstraint.localRotationSpeedLimit", "局部转速上限（°/秒）", "LIMIT"),
         ("inertiaConstraint.particleSpeedLimit", "模拟点速度上限（单位/秒）", "LIMIT"))),
-    ("DYNAMICS", "运动范围", (
-        ("motionConstraint.useMaxDistance", "启用最大偏移", "BOOL"),
-        ("motionConstraint.maxDistance", "最大偏移", "CURVE"),
-        ("motionConstraint.useBackstop", "启用回挡", "BOOL"),
-        ("motionConstraint.backstopRadius", "回挡半径", "FLOAT"),
-        ("motionConstraint.backstopDistance", "回挡距离", "CURVE"),
-        ("motionConstraint.stiffness", "运动约束强度", "FLOAT"))),
     ("DYNAMICS", "风", tuple(("wind." + path, label, "FLOAT") for path, label in (
         ("influence", "风影响"), ("frequency", "风频率"), ("turbulence", "扰动"),
         ("blend", "风混合"), ("synchronization", "同步"),
@@ -82,13 +91,14 @@ SECTIONS = (
         ("selfCollisionConstraint.clothMass", "相对质量", "FLOAT"))),
     ("COLLISION", "BoneSpring 碰撞", (
         ("colliderCollisionConstraint.limitDistance", "碰撞限制距离", "CURVE"),)),
-    ("ADVANCED", "运行与旋转", (
+    ("ADVANCED", "运行", (
         ("updateMode", "更新模式", "ENUM"),
         ("clothSimulateWeight", "游戏模拟权重", "FLOAT"),
-        ("rotationalInterpolation", "旋转插值", "FLOAT"),
-        ("rootRotation", "根旋转", "FLOAT"),
         ("resetSimulationToAnimationPoseWhenWeightLow", "低权重重置", "BOOL"),
         ("resetSimulationToAnimationPoseWeightThreshold", "低权重阈值", "FLOAT"))),
+    ("ADVANCED", "骨骼旋转", (
+        ("rotationalInterpolation", "旋转插值", "FLOAT"),
+        ("rootRotation", "根旋转", "FLOAT"))),
     ("ADVANCED", "游戏 LOD", (
         ("clothAnimatorAbilityLODThreshold", "Ability LOD 阈值", "INT"),
         ("clothAnimatorLODThreshold", "Animator LOD 阈值", "INT"),
@@ -102,12 +112,17 @@ SECTIONS = (
         ("cullingSettings.cameraCullingMethod", "Renderer 选择", "ENUM"),
         ("cullingSettings.distanceCullingLength", "距离剔除", "LIMIT"),
         ("cullingSettings.distanceCullingFadeRatio", "距离剔除淡出比例", "FLOAT"))),
-    ("ADVANCED", "BoneSpring", tuple(("springConstraint." + path, label, kind)
-        for path, label, kind in (("useSpring", "启用弹簧", "BOOL"),
-        ("springPower", "弹簧强度", "FLOAT"), ("limitDistance", "弹簧限制距离", "FLOAT"),
-        ("normalLimitRatio", "法线限制比例", "FLOAT"), ("springNoise", "弹簧扰动", "FLOAT")))),
 )
+CLOTH_TYPE_NAMES = {0: "网格布料", 1: "骨链布料", 10: "骨骼弹簧"}
+MAX_DISTANCE = "motionConstraint.maxDistance"
+MAX_DISTANCE_ENABLED = "motionConstraint.useMaxDistance"
+MOTION_TOGGLES = {
+    MAX_DISTANCE: MAX_DISTANCE_ENABLED,
+    "motionConstraint.backstopRadius": "motionConstraint.useBackstop",
+    "motionConstraint.backstopDistance": "motionConstraint.useBackstop",
+}
 ENUMS = {
+    "connectionMode": ((0, "骨链"), (1, "自动布面"), (2, "闭合布面"), (3, "开放布面")),
     "colliderCollisionConstraint.mode": ((0, "关闭"), (1, "Point · 模拟点"), (2, "Edge · 连线")),
     "selfCollisionConstraint.selfMode": ((0, "关闭"), (2, "FullMesh")),
     "selfCollisionConstraint.syncMode": ((0, "关闭"), (2, "FullMesh")),
@@ -161,8 +176,9 @@ def write_number(obj, path, value):
     """A single field edit affects only that field on explicitly checked groups."""
     targets = [obj]
     if obj.eiem_physics.kind in GROUPS:
+        mode = cloth_type(obj)
         selected = [item for item in objects_for(obj.eiem_physics.rig, "GROUPS")
-                    if item.eiem_physics.editor_selected]
+                    if item.eiem_physics.editor_selected and cloth_type(item) == mode]
         if obj in selected:
             targets = selected
     for target in targets:
@@ -182,6 +198,51 @@ def has_parameter(obj, path):
         return True
     return obj.eiem_physics.kind == "GROUP" and (
         path in AUTHOR.document.PARAMETERS or path in {"radius.value", "radius.useCurve"})
+
+
+def cloth_type(obj):
+    if obj.eiem_physics.mesh_cloth:
+        return AUTHOR.document.MESH_CLOTH
+    return int(read_number(obj, "clothType")) if has_parameter(obj, "clothType") else AUTHOR.document.BONE_CLOTH
+
+
+def parameter_applies(mode, path):
+    if path.startswith(("colliderCollisionConstraint.limitDistance", "springConstraint.")):
+        return mode == AUTHOR.document.BONE_SPRING
+    if path.startswith("reductionSetting."):
+        return mode == AUTHOR.document.MESH_CLOTH
+    if path == "connectionMode":
+        return mode == AUTHOR.document.BONE_CLOTH
+    if path in {"rotationalInterpolation", "rootRotation"}:
+        return mode != AUTHOR.document.MESH_CLOTH
+    if mode == AUTHOR.document.BONE_SPRING:
+        if path in {"gravity", "gravityDirection", "gravityFalloff", "colliderCollisionConstraint.mode"}:
+            return False
+        return not path.startswith(("motionConstraint.", "selfCollisionConstraint.",
+                                    "triangleBendingConstraint.", "distanceConstraint.", "tetherConstraint."))
+    return True
+
+
+def parameter_available(obj, path, kind):
+    if kind == "VECTOR":
+        return all(has_parameter(obj, path + "." + axis) for axis in "xyz")
+    return has_parameter(obj, path + ".value" if kind in {"CURVE", "LIMIT"} else path)
+
+
+def visible_parameter_sections(obj, tab=None, search=""):
+    mode = cloth_type(obj)
+    has_surface = mode == AUTHOR.document.MESH_CLOTH or (
+        mode == AUTHOR.document.BONE_CLOTH and read_number(obj, "connectionMode") != 0)
+    for section_tab, label, fields in SECTIONS:
+        if tab is not None and section_tab != tab:
+            continue
+        matching = tuple(item for item in fields
+                         if parameter_applies(mode, item[0]) and
+                         (has_surface or item[0] != "triangleBendingConstraint.stiffness") and
+                         search in (item[0] + item[1]).casefold() and
+                         parameter_available(obj, item[0], item[2]))
+        if matching:
+            yield section_tab, label, matching
 
 
 def vector_get(self, path):
@@ -278,11 +339,12 @@ for _tab, _label, _fields in SECTIONS:
     for _path, _name, _kind in _fields:
         if _kind in {"CURVE", "LIMIT"}:
             define_property(_path + ".value", _name, "FLOAT")
-            define_property(_path + (".useCurve" if _kind == "CURVE" else ".use"), "沿链变化" if _kind == "CURVE" else "启用", "BOOL")
+            define_property(_path + (".useCurve" if _kind == "CURVE" else ".use"), "沿深度变化" if _kind == "CURVE" else "启用", "BOOL")
         else:
             define_property(_path, _name, _kind)
 for _path, _name, _kind in COLLIDER_FIELDS:
     define_property(_path, _name, _kind)
+define_property("connectionMode", "连接方式", "ENUM")
 EFF_PG_physics_editor_values.__annotations__["collider_center"] = FloatVectorProperty(
     name="局部中心（Blender 坐标）", size=3,
     get=lambda self: vector_get(self, "center"),
@@ -316,17 +378,19 @@ def objects_for(rig, category):
 
 
 def active_item(context):
+    rig = rig_of_context(context)
     obj = getattr(context.scene, "eiem_physics_editor_item", None)
-    if obj and obj.eiem_physics.rig == rig_of_context(context):
+    if obj and obj.eiem_physics.rig == rig:
         return obj
-    return AUTHOR.group_of(context)
+    group = AUTHOR.group_of(context)
+    return group if group and group.eiem_physics.rig == rig else None
 
 
 def search_updated(self, context):
+    obj = active_item(context) if context else None
     query = self.eiem_physics_editor_search.casefold().strip()
-    if query:
-        matching = [tab for tab, label, fields in SECTIONS
-                    if any(query in (path + name).casefold() for path, name, kind in fields)]
+    if query and obj and obj.eiem_physics.kind in GROUPS:
+        matching = [tab for tab, _, _ in visible_parameter_sections(obj, search=query)]
         if matching and self.eiem_physics_editor_tab not in matching:
             self.eiem_physics_editor_tab = matching[0]
 
@@ -344,15 +408,16 @@ def list_index_updated(self, context):
 
 
 def parameter_targets(context, active):
+    mode = cloth_type(active)
     selected = [obj for obj in objects_for(active.eiem_physics.rig, "GROUPS")
-                if obj.eiem_physics.editor_selected]
+                if obj.eiem_physics.editor_selected and cloth_type(obj) == mode]
     return selected or [active]
 
 
-def scalar_paths(scope):
+def scalar_paths(scope, mode=None):
     return {full_path(path) for tab, label, fields in SECTIONS
             if scope == "ALL" or scope == "PRESET" and tab != "COLLISION" or tab == scope
-            for path, name, kind in fields}
+            for path, name, kind in fields if mode is None or parameter_applies(mode, path)}
 
 
 def copyable_parameter(record, scope):
@@ -361,7 +426,7 @@ def copyable_parameter(record, scope):
     except ValueError:
         return False
     path = record["path"]
-    if ".m_FileID" in path:
+    if ".m_FileID" in path or path == "serializeData.connectionMode":
         return False
     return scope == "ALL" or any(path == prefix or path.startswith(prefix + ".")
                                  for prefix in scalar_paths(scope))
@@ -372,13 +437,15 @@ def capture_parameters(obj, scope="ALL"):
     if NATIVE.is_parameter_group(obj):
         NATIVE.build_curve_mappings(obj)
     fields = obj.eiem_native_physics.fields
-    prefixes = scalar_paths(scope)
+    prefixes = scalar_paths(scope, None if scope == "ALL" else cloth_type(obj))
     records, curves = [], {}
     for field in fields:
         path = field.label
         record = {"path": path, "floating": bool(field.floating),
                   "value": float(field.value) if field.floating else int(field.integer)}
         if not copyable_parameter(record, scope):
+            continue
+        if scope != "ALL" and not any(path == prefix or path.startswith(prefix + ".") for prefix in prefixes):
             continue
         if any(path.startswith(parameter + ".curve.m_Curve.")
                for parameter in NATIVE.CURVE_PARAMETER_INDEX):
@@ -398,7 +465,7 @@ def capture_parameters(obj, scope="ALL"):
             curves[full_path("radius")] = copy.deepcopy(radius["keys"])
     payload = {"fields": records, "curves": curves, "scope": scope}
     if scope == "PRESET":
-        payload["chainType"] = int(read_number(obj, "clothType")) if has_parameter(obj, "clothType") else None
+        payload["chainType"] = cloth_type(obj)
     return payload
 
 
@@ -468,35 +535,44 @@ def add_scene_preset(scene, name, payload, source):
     return preset
 
 
-def preset_enum_items(scene, _context):
+def compatible_preset(scene, index, obj):
+    presets = scene.eiem_physics_editor_presets
+    if not 0 <= index < len(presets):
+        return False
+    if obj is None:
+        return True
+    try:
+        mode = json.loads(presets[index].payload).get("chainType")
+    except (AttributeError, ValueError):
+        return False
+    return mode is None or mode == cloth_type(obj)
+
+
+def preset_enum_items(scene, context):
+    obj = active_item(context) if context and context.scene == scene else None
     _PRESET_ENUM_ITEM_CACHE[:] = [
         ("PRESET_%d" % index, preset.name,
-         {"BUILTIN": "随插件提供", "IMPORTED": "从文件导入", "PROJECT": "当前工程"}.get(preset.source, ""))
-        for index, preset in enumerate(scene.eiem_physics_editor_presets)]
-    if not _PRESET_ENUM_ITEM_CACHE:
-        _PRESET_ENUM_ITEM_CACHE.append(("NONE", "无可用预设", "保存当前链或导入预设文件"))
+         {"BUILTIN": "随插件提供", "IMPORTED": "从文件导入", "PROJECT": "当前工程"}.get(preset.source, ""),
+         index + 1)
+        for index, preset in enumerate(scene.eiem_physics_editor_presets)
+        if compatible_preset(scene, index, obj)]
+    _PRESET_ENUM_ITEM_CACHE.insert(0, ("NONE", "选择预设", "", 0))
     return _PRESET_ENUM_ITEM_CACHE
 
 
-def preset_choice_updated(scene, _context):
-    choice = scene.eiem_physics_editor_preset_choice
-    if choice == "NONE":
-        scene.eiem_physics_editor_preset_index = -1
-    elif choice.startswith("PRESET_"):
-        index = int(choice[7:])
-        if index < len(scene.eiem_physics_editor_presets):
-            scene.eiem_physics_editor_preset_index = index
+def preset_choice_get(scene):
+    context = bpy.context
+    obj = active_item(context) if context.scene == scene else None
+    index = scene.eiem_physics_editor_preset_index
+    return index + 1 if compatible_preset(scene, index, obj) else 0
+
+
+def preset_choice_set(scene, value):
+    scene.eiem_physics_editor_preset_index = value - 1
 
 
 def set_scene_preset_index(scene, index):
-    presets = scene.eiem_physics_editor_presets
-    if not presets:
-        scene.eiem_physics_editor_preset_index = -1
-        scene.eiem_physics_editor_preset_choice = "NONE"
-        return
-    index = max(0, min(index, len(presets) - 1))
-    scene.eiem_physics_editor_preset_index = index
-    scene.eiem_physics_editor_preset_choice = "PRESET_%d" % index
+    scene.eiem_physics_editor_preset_index = max(-1, min(index, len(scene.eiem_physics_editor_presets) - 1))
 
 
 def refresh_bundled_presets(*_args):
@@ -549,24 +625,22 @@ def validate_plan(obj, payload):
     permitted = scalar_paths(payload["scope"])
     AUTHOR.document.require(payload["scope"] in {"ALL", "DYNAMICS", "COLLISION", "ADVANCED", "PRESET"}, "参数复制区域无效")
     if payload["scope"] == "PRESET" and payload.get("chainType") is not None:
-        target_type = NATIVE.native_field(obj, full_path("clothType"))
-        AUTHOR.document.require(target_type is not None and read_number(obj, "clothType") == payload["chainType"],
-                                "预设的模拟类型与目标链不匹配")
+        AUTHOR.document.require(cloth_type(obj) == payload["chainType"],
+                                "预设的模拟类型与目标组不匹配")
     wanted = set()
     for record in records:
         AUTHOR.document.native_parameter(record)
         path = record["path"]
         AUTHOR.document.require(path not in wanted and copyable_parameter(record, payload["scope"]),
                                 "参数剪贴板含重复或非编辑参数")
+        if path == full_path("clothType"):
+            AUTHOR.document.require(record["value"] == cloth_type(obj), "不能通过参数复制更改模拟类型")
         wanted.add(path)
         field = NATIVE.native_field(obj, path)
         if field is not None:
             AUTHOR.document.require(field.floating == record["floating"], "参数类型不匹配：" + path)
         elif obj.eiem_physics.kind == "NATIVE_GROUP":
             raise ValueError("Physics: 目标组缺少参数：" + path)
-        if obj.eiem_physics.kind == "GROUP" and path == "serializeData.clothType":
-            AUTHOR.document.require(record["value"] == AUTHOR.document.BONE_CLOTH,
-                                    "新增骨链使用 BoneCloth，不能将其他模拟类型当作相同模板复制")
     for parameter, keys in payload["curves"].items():
         AUTHOR.document.require(parameter in permitted and parameter in NATIVE.CURVE_PARAMETER_INDEX and
                                 isinstance(keys, list) and len(keys) >= 2, "曲线参数无效")
@@ -683,6 +757,8 @@ def restore_parameters(obj, backup):
 def paste_to_targets(targets, payload):
     AUTHOR.document.require(bool(targets), "没有粘贴目标")
     for obj in targets:
+        if obj.eiem_physics.kind == "GROUP":
+            AUTHOR.ensure_author_native_fields(obj)
         validate_plan(obj, payload)
     # Validate all targets first. Operators also provide one Blender Undo step.
     backups = [backup_parameters(obj) for obj in targets]
@@ -766,6 +842,8 @@ class EFF_OT_physics_editor_action(bpy.types.Operator):
                 index = context.scene.eiem_physics_editor_preset_index
                 AUTHOR.document.require(0 <= index < len(presets), "请选择参数预设")
                 if self.action == "APPLY_PRESET":
+                    AUTHOR.document.require(compatible_preset(context.scene, index, obj),
+                                            "请选择当前模拟类型的参数预设")
                     paste_to_targets(parameter_targets(context, obj), json.loads(presets[index].payload))
                     self.report({"INFO"}, "预设已应用；目标链原有碰撞引用与拓扑已保留")
                 else:
@@ -874,11 +952,7 @@ class EFF_UL_physics_items(bpy.types.UIList):
 
 
 def draw_parameter(layout, obj, path, label, kind):
-    if kind == "VECTOR":
-        available = all(has_parameter(obj, path + "." + axis) for axis in "xyz")
-    else:
-        available = has_parameter(obj, path + ".value" if kind in {"CURVE", "LIMIT"} else path)
-    if not available:
+    if not parameter_available(obj, path, kind):
         return
     row = layout.row(align=True)
     if obj.eiem_physics.kind in GROUPS:
@@ -889,6 +963,12 @@ def draw_parameter(layout, obj, path, label, kind):
                 for target in targets):
             row.label(text="混合", icon="SELECT_SUBTRACT")
     proxy = obj.eiem_physics_editor_values
+    toggle = MOTION_TOGGLES.get(path)
+    enabled = not toggle or not has_parameter(obj, toggle) or bool(read_number(obj, toggle))
+    if not enabled:
+        row.enabled = False
+        layout = layout.column()
+        layout.enabled = False
     if kind == "LIMIT":
         row.prop(proxy, property_name(path + ".use"), text="")
         values = row.row()
@@ -913,7 +993,8 @@ def draw_parameter(layout, obj, path, label, kind):
         node = NATIVE.curve_mapping_node(obj, full_path(path))
         if node:
             box = layout.box()
-            box.label(text="组内基线深度 0～1 → 倍率")
+            box.label(text="代理深度 0～1 → 倍率" if cloth_type(obj) == AUTHOR.document.MESH_CLOTH
+                      else "组内基线深度 0～1 → 倍率")
             if len(parameter_targets(bpy.context, obj)) > 1:
                 box.label(text="曲线编辑当前组；批量曲线使用复制/粘贴")
             box.template_curve_mapping(node, "mapping", type="NONE")
@@ -923,9 +1004,23 @@ def draw_parameter(layout, obj, path, label, kind):
 def draw_group_structure(layout, obj, context):
     if obj.eiem_physics.kind == "GROUP":
         layout.operator("eiem.physics_edit", text="选择本组骨骼").action = "SELECT_BONES"
-        for item in obj.eiem_physics.nodes:
-            found = AUTHOR.bones(obj.eiem_physics.rig).get(item.bone_id)
-            layout.prop(item, "role", text=found[0].name if found else "骨骼已删除")
+        mode = read_number(obj, "connectionMode")
+        if parameter_applies(cloth_type(obj), "connectionMode") and has_parameter(obj, "connectionMode"):
+            layout.prop(obj.eiem_physics_editor_values, property_name("connectionMode"))
+        nodes = obj.eiem_physics.nodes
+        roots = [i for i, item in enumerate(nodes) if item.role == "FIXED"]
+        lookup = AUTHOR.bones(obj.eiem_physics.rig)
+        for index, item in enumerate(nodes):
+            found = lookup.get(item.bone_id)
+            row = layout.row(align=True)
+            row.prop(item, "role", text=found[0].name if found else "骨骼已删除")
+            if mode in (2, 3) and index in roots and index != roots[0]:
+                op = row.operator("eiem.physics_edit", text="", icon="TRIA_UP")
+                op.action, op.index = "MOVE_ROOT_UP", index
+        if mode in (2, 3):
+            layout.label(text="游戏按当前固定根顺序连接相邻骨链")
+        elif mode == 1:
+            layout.label(text="游戏根据骨骼分布生成布面")
         row = layout.row(align=True)
         row.operator("eiem.physics_edit", text="加入所选骨骼").action = "ADD_NODES"
         row.operator("eiem.physics_edit", text="移除所选骨骼").action = "REMOVE_NODES"
@@ -941,6 +1036,8 @@ def draw_group_structure(layout, obj, context):
             op.root_source, op.target = identity, obj.name
         ignored = NATIVE.source.referenced_sources(component, NATIVE.source.IGNORE_REFERENCE, "Transform")
         layout.label(text="排除子树：%d · 来源结构保留" % len(ignored))
+        if cloth_type(obj) == AUTHOR.document.BONE_SPRING:
+            layout.label(text="骨骼弹簧使用骨链连接，根部弹簧与子骨摆动分别设置")
         layout.label(text="源节点选择写回待确认，当前仅显示映射")
         if obj.get(NATIVE.SELECTION_PREVIEW_ERROR):
             layout.label(text="源点绑定未确认；显示原始点与骨骼层级", icon="INFO")
@@ -1027,7 +1124,7 @@ class EFF_PT_physics_editor(bpy.types.Panel):
             layout.prop(scene, "eiem_physics_group", text="当前组")
         layout.menu("EFF_MT_physics_create", text="创建 / 导入", icon="ADD")
         if not rig:
-            layout.label(text="选择 EFF 骨架或物理条目")
+            layout.label(text="选择骨架或物理条目")
             return
         layout.label(text="骨架：" + rig.name)
         layout.prop(scene, "eiem_physics_editor_category", expand=True)
@@ -1047,23 +1144,28 @@ class EFF_PT_physics_editor(bpy.types.Panel):
             layout.label(text="编辑：" + (obj.eiem_physics.label or obj.name))
             layout.prop(obj.eiem_physics, "label")
             if obj.eiem_physics.kind == "GROUP":
-                op = layout.operator("eiem.physics_editor_action", text="删除物理链", icon="TRASH")
+                op = layout.operator("eiem.physics_editor_action", text="删除物理组", icon="TRASH")
                 op.action, op.target = "DELETE_CHAIN", obj.name
             if NATIVE.is_native(obj):
                 layout.prop(obj.eiem_native_physics, "disabled", text="禁用游戏组件")
             if obj.eiem_physics.kind in COLLIDERS:
                 draw_collider(layout, obj)
+            elif obj.eiem_physics.mesh_cloth:
+                layout.label(text="实验网格布料已暂停，工程数据仍保留", icon="INFO")
             elif obj.eiem_physics.kind in GROUPS:
+                mode = cloth_type(obj)
+                mesh_cloth = mode == AUTHOR.document.MESH_CLOTH
+                layout.label(text="模拟类型：" + CLOTH_TYPE_NAMES.get(mode, str(mode)))
                 row = layout.row(align=True)
                 op = row.operator("eiem.physics_editor_action", text="复制全部参数")
                 op.action, op.scope = "COPY", "ALL"
                 op = row.operator("eiem.physics_editor_action", text="粘贴到所选（%d）" % len(parameter_targets(context, obj)))
                 op.action = "PASTE"
-                layout.label(text="复制参数不复制骨骼拓扑、动画或游戏运行时权重", icon="INFO")
                 layout.label(text="物理参数预设")
                 preset_index = scene.eiem_physics_editor_preset_index
                 layout.prop(scene, "eiem_physics_editor_preset_choice", text="预设")
-                if 0 <= preset_index < len(scene.eiem_physics_editor_presets):
+                preset_available = compatible_preset(scene, preset_index, obj)
+                if preset_available:
                     source = scene.eiem_physics_editor_presets[preset_index].source
                     source_label = {"BUILTIN": "随插件提供", "IMPORTED": "从文件导入", "PROJECT": "当前工程"}.get(source, "")
                     if source_label:
@@ -1071,39 +1173,39 @@ class EFF_PT_physics_editor(bpy.types.Panel):
                 layout.prop(scene, "eiem_physics_editor_preset_name", text="名称")
                 row = layout.row(align=True)
                 row.operator("eiem.physics_editor_action", text="新增 / 更新预设", icon="ADD").action = "SAVE_PRESET"
-                row.operator("eiem.physics_editor_action", text="应用预设", icon="CHECKMARK").action = "APPLY_PRESET"
-                row.operator("eiem.physics_editor_action", text="删除预设", icon="TRASH").action = "DELETE_PRESET"
+                actions = row.row(align=True)
+                actions.enabled = preset_available
+                actions.operator("eiem.physics_editor_action", text="应用预设", icon="CHECKMARK").action = "APPLY_PRESET"
+                actions.operator("eiem.physics_editor_action", text="删除预设", icon="TRASH").action = "DELETE_PRESET"
                 row = layout.row(align=True)
                 row.operator("eiem.physics_preset_import", text="导入预设文件", icon="IMPORT")
-                op = row.operator("eiem.physics_preset_export", text="导出当前链", icon="EXPORT")
+                op = row.operator("eiem.physics_preset_export", text="导出当前组预设", icon="EXPORT")
                 op.target = obj.name
-                layout.label(text="预设只复制参数与曲线；碰撞体、骨骼和链结构沿用目标链")
                 layout.prop(scene, "eiem_physics_editor_tab", expand=True)
                 layout.prop(scene, "eiem_physics_editor_search", text="查找参数", icon="VIEWZOOM")
                 tab = scene.eiem_physics_editor_tab
                 if tab == "STRUCTURE":
-                    draw_group_structure(layout, obj, context)
+                    if mesh_cloth:
+                        layout.label(text="沿用游戏组件的布料选区与代理")
+                        draw_collision_list(layout, obj)
+                    else:
+                        draw_group_structure(layout, obj, context)
                 else:
                     row = layout.row(align=True)
                     op = row.operator("eiem.physics_editor_action", text="复制当前区参数")
                     op.action, op.scope = "COPY", tab
-                    search = scene.eiem_physics_editor_search.casefold()
-                    for section_tab, label, fields in SECTIONS:
-                        if section_tab != tab:
-                            continue
-                        if "BoneSpring" in label and read_number(obj, "clothType") != 10:
-                            continue
-                        filtered = [item for item in fields if not search or search in (item[0] + item[1]).casefold()]
-                        if not filtered:
-                            continue
+                    search = scene.eiem_physics_editor_search.casefold().strip()
+                    for _, label, fields in visible_parameter_sections(obj, tab, search):
                         if search:
                             body = layout.box()
                             body.label(text=label)
                         else:
-                            header, body = layout.panel("eiem_physics_section_" + label, default_closed=label not in {"基础动力", "角度恢复", "角度限制", "身体碰撞"})
+                            expanded = label in {"基础动力", "根部弹簧", "角度恢复", "角度限制", "身体碰撞"} or (
+                                mesh_cloth and label == "运动范围")
+                            header, body = layout.panel("eiem_physics_section_" + label, default_closed=not expanded)
                             header.label(text=label)
                         if body:
-                            for path, name, kind in filtered:
+                            for path, name, kind in fields:
                                 draw_parameter(body, obj, path, name, kind)
                     if tab == "COLLISION":
                         draw_collision_list(layout, obj)
@@ -1119,7 +1221,6 @@ class EFF_PT_physics_editor(bpy.types.Panel):
         header.label(text="物理作者文件")
         if body:
             body.operator("eiem.export_physics", text="导出所选物理作者数据")
-        layout.label(text="当前为物理作者编辑；新增物理游戏接入待完成", icon="INFO")
 
 
 CLASSES = (EFF_PG_physics_editor_values, EFF_PG_physics_editor_preset, EFF_UL_physics_items,
@@ -1151,7 +1252,7 @@ def register(author, native):
     bpy.types.Scene.eiem_physics_editor_presets = CollectionProperty(type=EFF_PG_physics_editor_preset)
     bpy.types.Scene.eiem_physics_editor_preset_index = IntProperty(default=0)
     bpy.types.Scene.eiem_physics_editor_preset_choice = EnumProperty(
-        name="预设", items=preset_enum_items, update=preset_choice_updated)
+        name="预设", items=preset_enum_items, get=preset_choice_get, set=preset_choice_set)
     bpy.types.Scene.eiem_physics_editor_preset_name = StringProperty(name="预设名称")
     if _physics_preset_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_physics_preset_load_post)

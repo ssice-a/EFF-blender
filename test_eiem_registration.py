@@ -96,7 +96,9 @@ for cycle in range(3):
     assert bpy.ops.eiem.physics_curve_key.get_rna_type() is not None
     assert bpy.ops.eiem.switch_create.get_rna_type() is not None
     assert bpy.ops.eiem.switch_key_record.get_rna_type() is not None
-    assert bpy.ops.eiem.switch_create_confirm.get_rna_type() is not None
+    assert "switch_create_confirm" not in dir(bpy.ops.eiem)
+    assert not {"shape_animation", "animation_key", "animation_group_select",
+                "animation_members"} & set(dir(bpy.ops.eiem))
     assert bpy.ops.eiem.mesh_restore_source.get_rna_type() is not None
     assert bpy.ops.eiem.switch_state_drag.get_rna_type() is not None
     assert bpy.ops.eiem.switch_member_add.get_rna_type() is not None
@@ -106,11 +108,12 @@ for cycle in range(3):
     assert hasattr(bpy.types, "EFF_UL_switch_states")
     assert hasattr(bpy.types, "VIEW3D_PT_eiem_updates")
     assert hasattr(bpy.types, "VIEW3D_PT_eiem_switches")
-    assert hasattr(bpy.types, "EFF_PT_shape_animation")
+    assert not hasattr(bpy.types, "VIEW3D_PT_eiem_shortcuts")
+    assert bpy.types.VIEW3D_PT_eiem_switches.bl_label == '切换组'
     assert hasattr(bpy.types, "EFF_PT_physics_editor")
     for panel_name in ("VIEW3D_PT_eiem_switches", "VIEW3D_PT_eiem_updates",
-                       "VIEW3D_PT_eiem_shared_tools", "EFF_PT_shape_animation",
-                       "EFF_PT_physics_editor"):
+                       "VIEW3D_PT_eiem_shared_tools",
+                       "EFF_PT_physics_editor", "EFF_PT_shape_animation"):
         panel = getattr(bpy.types, panel_name)
         assert panel.bl_space_type == "VIEW_3D"
         assert panel.bl_region_type == "UI"

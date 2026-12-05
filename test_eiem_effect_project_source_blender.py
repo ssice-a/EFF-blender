@@ -17,7 +17,7 @@ fx = addon.eiem_blender_addon.effect_editor
 
 with tempfile.TemporaryDirectory(prefix='EFF-project-effect-') as temporary:
     folder = Path(temporary)
-    fx.project_source._cache_root = lambda: folder / 'sources'
+    fx.project_source.cache_root = lambda: folder / 'sources'
     fx.effect_cache = lambda: str(folder / 'builds')
     source = shutil.copytree(fixture, folder / 'direct-import.efffx')
     root = fx.import_source(bpy.context, source)

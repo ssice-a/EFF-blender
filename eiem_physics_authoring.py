@@ -40,8 +40,11 @@ PARAMETER_CLIPBOARD_VERSION = 2
 
 
 def rig_of(obj):
-    if obj and obj.type == "ARMATURE" and obj.get("eiem_section"):
+    if obj and obj.type == "ARMATURE":
         return obj
+    if obj and obj.type == "MESH":
+        return next((mod.object for mod in obj.modifiers
+                     if mod.type == "ARMATURE" and mod.object), None)
     return obj.eiem_physics.rig if obj and hasattr(obj, "eiem_physics") else None
 
 
@@ -359,7 +362,7 @@ def bone_id(bone):
 
 
 def bones(rig):
-    document.require(rig and rig.type == "ARMATURE" and rig.get("eiem_section"), "请选择 EFF 共享骨架")
+    document.require(rig and rig.type == "ARMATURE", "请选择物理链所属的骨架")
     result = {}
     for bone, record, source in API["skeleton_author_nodes"](rig):
         key = bone.get("eiem_physics_id")
@@ -371,7 +374,7 @@ def bones(rig):
 
 def selected_bones(rig):
     if rig.mode == "EDIT":
-        return list(bpy.context.selected_editable_bones or [])
+        return [bone for bone in bpy.context.selected_editable_bones or [] if bone.id_data == rig.data]
     if rig.mode == "POSE":
         return [pose.bone for pose in bpy.context.selected_pose_bones or [] if pose.id_data == rig]
     raise ValueError("Physics: 请进入 Rig 的编辑模式或姿态模式选择骨骼")
@@ -431,6 +434,8 @@ def rebuild_group(obj):
     """Draw an authored group from its explicit bone references."""
     global _REBUILDING_GROUPS
     if not obj or obj.eiem_physics.kind != "GROUP" or not obj.eiem_physics.rig:
+        return
+    if obj.eiem_physics.mesh_cloth:
         return
     _REBUILDING_GROUPS = True
     try:
@@ -614,6 +619,35 @@ def create_group(rig, selection, name="物理链", template=None, *, imported=No
     return obj
 
 
+def create_mesh_group(rig, name="网格布料", *, imported=None):
+    document.require(rig and rig.type == "ARMATURE", "请选择使用骨架蒙皮的网格")
+    obj = new_helper(name, rig, "GROUP")
+    obj.parent = rig
+    values = obj.eiem_physics
+    values.mesh_cloth = True
+    if imported:
+        values.identity = imported["id"]
+        for key, value in imported["parameters"].items():
+            setattr(values, key, value)
+    load_complete_author_fields(obj, imported["nativeParameters"] if imported else [],
+                                imported["radius"] if imported else document.default_radius(),
+                                mesh_transition=imported is None)
+    bpy.context.scene.eiem_physics_group = obj
+    return obj
+
+
+def mesh_role_attribute(group):
+    return "eff_cloth_" + group.eiem_physics.identity
+
+
+def set_mesh_roles(mesh, group, roles):
+    name = mesh_role_attribute(group)
+    attr = mesh.attributes.get(name) or mesh.attributes.new(name, "INT", "POINT")
+    document.require(len(attr.data) == len(roles), "网格布料选区与网格顶点数不一致")
+    attr.data.foreach_set("value", roles)
+    mesh.update()
+
+
 def duplicate_group(source):
     data = source.eiem_physics
     lookup = bones(data.rig)
@@ -737,10 +771,11 @@ def ensure_author_native_fields(obj):
     if not len(state.fields) and obj.eiem_physics.native_parameter_snapshot:
         records = author_native_field_records(obj)
         load_author_native_fields(obj, records)
-    if native.native_number(obj, "serializeData.clothType", document.BONE_CLOTH) != document.BONE_CLOTH:
+    if not obj.eiem_physics.mesh_cloth and native.native_number(
+            obj, "serializeData.clothType", document.BONE_CLOTH) != document.BONE_CLOTH:
         return
     paths = {field.label for field in state.fields}
-    if not paths.issuperset(default_author_scalar_paths()) or not native.is_parameter_group(obj):
+    if not paths.issuperset(default_author_scalar_paths(obj.eiem_physics.mesh_cloth)) or not native.is_parameter_group(obj):
         radius = author_radius_record(obj)
         load_complete_author_fields(obj, author_native_field_records(obj), radius)
 
@@ -980,32 +1015,38 @@ def _author_values_as_native_fields(author):
     return values
 
 
-@lru_cache(maxsize=1)
-def default_author_fields():
+@lru_cache(maxsize=3)
+def default_author_fields(mesh_cloth=False, mesh_transition=False):
+    defaults = (document.default_mesh_cloth(transition=mesh_transition) if mesh_cloth
+                else document.default_bone_cloth())
     return tuple((".".join(map(str, path)), value)
                  for path, value in native.source.numeric_fields(
-                     {"serializeData": document.default_bone_cloth()}))
+                     {"serializeData": defaults}))
 
 
-@lru_cache(maxsize=1)
-def default_author_scalar_paths():
-    return frozenset(path for path, _ in default_author_fields() if ".curve.m_Curve." not in path)
+@lru_cache(maxsize=2)
+def default_author_scalar_paths(mesh_cloth=False):
+    return frozenset(path for path, _ in default_author_fields(mesh_cloth) if ".curve.m_Curve." not in path)
 
 
-def load_complete_author_fields(obj, records, radius):
+def load_complete_author_fields(obj, records, radius, *, mesh_transition=False):
     """Fill absent author fields while retaining existing scalar and curve values."""
     fields = {record["path"]: record for record in records}
+    mesh_cloth = obj.eiem_physics.mesh_cloth
     cloth_type = fields.get("serializeData.clothType", {}).get("value", document.BONE_CLOTH)
-    if int(cloth_type) == document.BONE_CLOTH:
+    if mesh_cloth or int(cloth_type) == document.BONE_CLOTH:
         existing_curves = {path.split(".curve.m_Curve.", 1)[0] for path in fields
                            if ".curve.m_Curve." in path}
-        for path, value in default_author_fields():
+        for path, value in default_author_fields(mesh_cloth, mesh_transition):
             curve, separator, _ = path.partition(".curve.m_Curve.")
             if separator and curve in existing_curves:
                 continue
             floating = type(value) is float
             fields.setdefault(path, {"path": path, "floating": floating,
                                      "value": value if floating else int(value)})
+    if mesh_cloth:
+        fields["serializeData.clothType"] = {"path": "serializeData.clothType",
+                                             "floating": False, "value": document.MESH_CLOTH}
     load_author_radius(obj, radius)
     compact = {"parameters": {name: getattr(obj.eiem_physics, name) for name in document.PARAMETERS},
                "radius": radius}
@@ -1235,6 +1276,7 @@ def create_collider(rig, bone, shape="CAPSULE", name="碰撞体"):
 def author_document(groups, skeleton_path):
     document.require(bool(groups), "请选择物理组")
     document.require(all(o.eiem_physics.kind == "GROUP" for o in groups), "导出对象必须是物理组")
+    document.require(not any(o.eiem_physics.mesh_cloth for o in groups), "网格布料暂不支持导出")
     rig = groups[0].eiem_physics.rig
     document.require(all(o.eiem_physics.rig == rig for o in groups), "一份 Physics 只能引用一个共享 Rig")
     lookup = bones(rig)
@@ -1260,11 +1302,12 @@ def author_document(groups, skeleton_path):
             refs.append(cid)
         author = {"parameters": {k: getattr(p, k) for k in document.PARAMETERS},
                   "radius": author_radius_record(obj)}
-        group_records.append({"id": p.identity, "name": p.label,
+        record = {"id": p.identity, "name": p.label,
             "nodes": [{"bone": bone_path(n.bone_id), "role": n.role} for n in p.nodes],
             "parameters": author["parameters"], "radius": author["radius"],
             "nativeParameters": author_native_parameters(obj, author),
-            "colliders": sorted(refs)})
+            "colliders": sorted(refs)}
+        group_records.append(record)
     colliders = []
     for cid, obj in sorted(collider_objects.items()):
         p = obj.eiem_physics
@@ -1326,7 +1369,8 @@ def author_document(groups, skeleton_path):
     identity = rig.get("eiem_physics_resource_id")
     if not identity:
         identity = rig["eiem_physics_resource_id"] = uuid.uuid4().hex
-    result = {"version": document.VERSION, "purpose": "authoring", "coordinate": document.COORDINATE,
+    result = {"version": document.VERSION,
+              "purpose": "authoring", "coordinate": document.COORDINATE,
               "backend": "BeyondDynamicBone", "id": str(identity), "skeleton": skeleton_path,
               "groups": group_records, "colliders": colliders}
     paths = {record[0] for bone, record, source in API["skeleton_author_nodes"](rig)}
@@ -1373,12 +1417,19 @@ def atomic_write(path, data):
             os.unlink(temporary)
 
 
-def import_physics(filename, rig=None):
+def import_physics(filename, rig=None, mesh_parts=None):
     filename = Path(filename).resolve()
     with filename.open("rb") as stream:
         if stream.read(12) == native.source.MAGIC + b"\x02\x00\x00\x00":
             return native.import_source(filename, rig)
     payload = document.read(filename)
+    for group in payload["groups"]:
+        if "meshParts" not in group:
+            continue
+        for part, points in group["meshParts"].items():
+            obj = (mesh_parts or {}).get(part)
+            document.require(obj and len(obj.data.vertices) == len(points),
+                             "网格布料必须与对应 Mod Part 一起导入：" + part)
     skeleton = API["read_skeleton"](API["safe_path"](filename.parent, payload["skeleton"]))
     document.validate(payload, {n[0] for n in skeleton["nodes"]})
     document.require(bpy.context.mode == "OBJECT", "请回到物体模式后导入")
@@ -1404,7 +1455,12 @@ def import_physics(filename, rig=None):
                          "当前 Rig 已包含同身份 Physics，请导入到新的 Rig")
         made_groups = []
         for g in payload["groups"]:
-            obj = create_group(rig, [by_path[n["bone"]] for n in g["nodes"]], g["name"], imported=g)
+            if "meshParts" in g:
+                obj = create_mesh_group(rig, g["name"], imported=g)
+                for part, points in g["meshParts"].items():
+                    set_mesh_roles(mesh_parts[part].data, obj, [point[3] for point in points])
+            else:
+                obj = create_group(rig, [by_path[n["bone"]] for n in g["nodes"]], g["name"], imported=g)
             obj["eiem_physics_source_file"] = str(filename)
             for n, record in zip(obj.eiem_physics.nodes, g["nodes"]):
                 n.role = record["role"]
@@ -1476,6 +1532,7 @@ class EFF_PG_physics(bpy.types.PropertyGroup):
     kind: EnumProperty(items=[("NONE", "无", ""), ("GROUP", "物理组", ""), ("COLLIDER", "碰撞体", ""),
                               ("NATIVE_GROUP", "源物理组", ""), ("NATIVE_COLLIDER", "源碰撞体", "")])
     identity: StringProperty()
+    mesh_cloth: bpy.props.BoolProperty(options={"HIDDEN"})
     label: StringProperty(name="名称")
     rig: PointerProperty(type=bpy.types.Object, poll=lambda self, obj: obj.type == "ARMATURE")
     bone_id: StringProperty()
@@ -1570,11 +1627,29 @@ class EFF_OT_physics_edit(bpy.types.Operator):
                 return {"FINISHED"}
             elif self.action == "CREATE":
                 rig = rig_of(obj)
-                document.require(rig is not None, "请选择共享 Rig 上的骨骼")
-                selection = [bone.name for bone in selected_bones(rig)]
-                if context.mode != "OBJECT":
-                    bpy.ops.object.mode_set(mode="OBJECT")
-                created = create_group(rig, [rig.data.bones[name] for name in selection])
+                document.require(rig is not None, "请在骨架上选择要模拟的骨骼")
+                document.require(rig.is_editable and rig.data.is_editable, "请先创建可编辑的本地骨架")
+                selection = {bone.name: bone for bone in selected_bones(rig)}
+                document.require(len(selection) >= 2, "至少选择一根固定根骨和一根运动骨骼")
+                document.require(any(bone.parent and bone.parent.name in selection for bone in selection.values()),
+                                 "请选择至少一对相邻的父子骨骼")
+                mode = rig.mode
+                bpy.ops.object.mode_set(mode="OBJECT")
+                try:
+                    created = create_group(rig, [rig.data.bones[name] for name in selection])
+                except Exception:
+                    bpy.ops.object.mode_set(mode=mode)
+                    raise
+                if context.scene.eiem_physics_visibility in {"NONE", "COLLIDERS"}:
+                    context.scene.eiem_physics_visibility = "CURRENT"
+            elif self.action == "MOVE_ROOT_UP":
+                document.require(group and group.eiem_physics.kind == "GROUP", "请选择新增物理组")
+                nodes = group.eiem_physics.nodes
+                roots = [i for i, node in enumerate(nodes) if node.role == "FIXED"]
+                document.require(self.index in roots[1:], "固定根已经排在首位或不存在")
+                nodes.move(self.index, roots[roots.index(self.index) - 1])
+                rebuild_group(group)
+                return {"FINISHED"}
             elif self.action in ("ADD_NODES", "REMOVE_NODES"):
                 document.require(group and group.eiem_physics.kind == "GROUP", "请选择新增物理组")
                 rig = group.eiem_physics.rig
@@ -1595,12 +1670,13 @@ class EFF_OT_physics_edit(bpy.types.Operator):
                 document.require(group is not None, "请选择物理组")
                 created = duplicate_group(group)
             elif self.action in document.SHAPES:
-                rig = (group.eiem_physics.rig if group else None) or rig_of(obj)
+                rig = rig_of(obj) or (group.eiem_physics.rig if group else None)
                 if rig is None:
                     item = getattr(context.scene, "eiem_physics_editor_item", None)
                     rig = rig_of(item)
                 document.require(rig is not None, "请先选择要创建碰撞体的 Rig")
-                bone = rig.data.bones.active
+                document.require(rig.is_editable and rig.data.is_editable, "请先创建可编辑的本地骨架")
+                bone = rig.data.edit_bones.active if rig.mode == "EDIT" else rig.data.bones.active
                 document.require(bone is not None, "请先在 Rig 上选中碰撞体绑定骨骼")
                 name = bone.name
                 if context.mode != "OBJECT":

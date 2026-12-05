@@ -179,41 +179,27 @@ def capture_switch_state(group, state, context=None):
 
 
 def validate_switch_key(value):
-    """Use the same finite key vocabulary as the runtime INI parser."""
-    parts = [part.strip().upper() for part in str(value).split("+")]
-    modifiers = parts[:-1]
-    if (not parts
-            or any(part not in {"CTRL", "SHIFT", "ALT"}
-                   for part in modifiers)
-            or len(set(modifiers)) != len(modifiers)):
-        raise ValueError("快捷键无效：" + str(value))
-    key = parts[-1]
-    names = {
-        "INSERT", "DELETE", "HOME", "END", "PAGEUP", "PAGEDOWN",
-        "LEFT", "RIGHT", "UP", "DOWN", "SPACE", "ENTER", "ESC",
-        "TAB", "BACKSPACE", "CAPSLOCK", "TILDE", "/", "SLASH",
-        "NUMPADPLUS", "NUMPADMINUS", "NUMPADMULTIPLY",
-        "NUMPADDIVIDE", "NUMPADDECIMAL",
-    }
-    if not (re.fullmatch(r"[A-Z0-9]", key)
-            or re.fullmatch(r"NUMPAD[0-9]", key) or key in names
-            or re.fullmatch(r"F(?:[1-9]|1[0-9]|2[0-4])", key)):
-        raise ValueError("快捷键无效：" + str(value))
-    ordered = [modifier for modifier in ("CTRL", "SHIFT", "ALT")
-               if modifier in modifiers]
-    return "+".join(ordered + ["/" if key == "SLASH" else key])
+    if __package__:
+        from . import eiem_native_export
+    else:
+        import eiem_native_export
+    try:
+        return eiem_native_export.input_keys().canonical_key(value)
+    except ValueError as error:
+        raise ValueError("快捷键无效：" + str(value)) from error
 
 
 def switch_key_from_event(event):
-    """Translate one Blender keyboard press into the runtime INI vocabulary."""
-    if getattr(event, "value", "") != "PRESS":
-        raise ValueError("请按下一个键")
+    """Translate one Blender key, mouse click, or wheel step."""
     event_type = str(getattr(event, "type", "")).upper()
+    value = getattr(event, "value", "")
+    if value != "PRESS" and not (event_type.startswith("WHEEL") and value == "NOTHING"):
+        raise ValueError("请按下一个键")
     aliases = {
         "ZERO": "0", "ONE": "1", "TWO": "2", "THREE": "3",
         "FOUR": "4", "FIVE": "5", "SIX": "6", "SEVEN": "7",
         "EIGHT": "8", "NINE": "9", "DEL": "DELETE", "RET": "ENTER",
-        "NUMPAD_ENTER": "ENTER", "LEFT_ARROW": "LEFT",
+        "NUMPAD_ENTER": "NUMPADENTER", "LEFT_ARROW": "LEFT",
         "NUMPAD_0": "NUMPAD0", "NUMPAD_1": "NUMPAD1",
         "NUMPAD_2": "NUMPAD2", "NUMPAD_3": "NUMPAD3",
         "NUMPAD_4": "NUMPAD4", "NUMPAD_5": "NUMPAD5",
@@ -226,8 +212,18 @@ def switch_key_from_event(event):
         "RIGHT_ARROW": "RIGHT", "UP_ARROW": "UP", "DOWN_ARROW": "DOWN",
         "PAGE_UP": "PAGEUP", "PAGE_DOWN": "PAGEDOWN",
         "BACK_SPACE": "BACKSPACE", "CAPS_LOCK": "CAPSLOCK",
-        "ACCENT_GRAVE": "TILDE",
-        "SLASH": "/",
+        "ACCENT_GRAVE": "TILDE", "GRLESS": "OEM102",
+        "SLASH": "/", "SEMI_COLON": "SEMICOLON",
+        "LEFT_BRACKET": "LEFTBRACKET", "RIGHT_BRACKET": "RIGHTBRACKET",
+        "LEFT_CTRL": "LEFTCTRL", "RIGHT_CTRL": "RIGHTCTRL",
+        "LEFT_SHIFT": "LEFTSHIFT", "RIGHT_SHIFT": "RIGHTSHIFT",
+        "LEFT_ALT": "LEFTALT", "RIGHT_ALT": "RIGHTALT",
+        "APP": "APPS", "MEDIA_PLAY": "MEDIAPLAYPAUSE", "MEDIA_STOP": "MEDIASTOP",
+        "MEDIA_FIRST": "MEDIAPREVIOUS", "MEDIA_LAST": "MEDIANEXT",
+        "LEFTMOUSE": "MOUSE1", "RIGHTMOUSE": "MOUSE2", "MIDDLEMOUSE": "MOUSE3",
+        "BUTTON4MOUSE": "MOUSE4", "BUTTON5MOUSE": "MOUSE5",
+        "WHEELUPMOUSE": "WHEELUP", "WHEELDOWNMOUSE": "WHEELDOWN",
+        "WHEELLEFTMOUSE": "WHEELLEFT", "WHEELRIGHTMOUSE": "WHEELRIGHT",
     }
     key = aliases.get(event_type, event_type)
     modifiers = []
@@ -237,16 +233,19 @@ def switch_key_from_event(event):
         modifiers.append("SHIFT")
     if bool(getattr(event, "alt", False)):
         modifiers.append("ALT")
+    if bool(getattr(event, "oskey", False)):
+        modifiers.append("WIN")
     return validate_switch_key("+".join(modifiers + [key]))
 
 
 def classify_switch_key_event(event):
     """Classify a modal recording event without consuming unrelated input."""
-    if getattr(event, "value", "") != "PRESS":
-        return "WAIT", None
     event_type = str(getattr(event, "type", "")).upper()
+    value = getattr(event, "value", "")
+    if value != "PRESS" and not (event_type.startswith("WHEEL") and value == "NOTHING"):
+        return "WAIT", None
     modifiers = any(bool(getattr(event, name, False))
-                    for name in ("ctrl", "shift", "alt"))
+                    for name in ("ctrl", "shift", "alt", "oskey"))
     if event_type == "ESC" and not modifiers:
         return "CANCEL", None
     if event_type in {"LEFT_CTRL", "RIGHT_CTRL", "LEFT_SHIFT", "RIGHT_SHIFT",
@@ -261,6 +260,11 @@ def classify_switch_key_event(event):
 def set_switch_group_key(group, key, scene=None):
     scene = scene or bpy.context.scene
     key = validate_switch_key(key)
+    from . import eiem_shortcut_ui
+    groups = switch_groups(scene)
+    for item in scene.eiem_shortcut_commands:
+        if item.group is None and eiem_shortcut_ui.legacy_owner(item, groups) == group:
+            item.group, item.key = group, ''
     group["eiem_key"] = key
     return key
 
@@ -281,7 +285,8 @@ def material_switch_definition(group):
     default = int(group.default_option)
     if not 0 <= default < len(options):
         raise ValueError("材质切换默认项超出选项范围")
-    return dict(identity=identity, label=label, key=validate_switch_key(group.key),
+    return dict(identity=identity, label=label,
+                key=validate_switch_key(group.key) if group.key else "",
                 slot=int(group.slot_index), options=options, default=default)
 
 
@@ -532,11 +537,12 @@ def restore_mesh_source_binding(obj, scene=None):
     return str(source["eiem_section"])
 
 
-def create_switch_group(name, key, objects, scene=None):
+def create_switch_group(name, key, objects=(), scene=None):
     scene = scene or bpy.context.scene
     objects = list(objects)
     key = validate_switch_key(key)
-    validate_switch_meshes(objects)
+    if objects:
+        validate_switch_meshes(objects)
     root = next(
         (collection for collection in scene.collection.children
          if collection.get("eiem_switch_root")), None)
@@ -550,9 +556,11 @@ def create_switch_group(name, key, objects, scene=None):
     root.children.link(group)
     for obj in objects:
         group.objects.link(obj)
-    shown = add_switch_state(group, "款式 1")
-    capture_switch_state(group, shown)
-    add_switch_state(group, "款式 2")
+    state_label = '款式' if objects else '状态'
+    shown = add_switch_state(group, state_label + ' 1')
+    if objects:
+        capture_switch_state(group, shown)
+    add_switch_state(group, state_label + ' 2')
     scene.eiem_switch_active = group
     return group
 
@@ -563,6 +571,8 @@ def delete_switch_group(group, scene=None, context=None):
     context = context or bpy.context
     if not group or not group.get("eiem_switch_group"):
         raise ValueError("当前切换组不存在")
+    from . import eiem_shortcut_ui
+    eiem_shortcut_ui.remove_group_operations(scene, group)
     members = switch_members(group)
     restore_switch_preview(members, context)
     parents = [collection for collection in
@@ -586,6 +596,29 @@ def mesh_source_identity(obj):
     package = str(obj.get("eiem_author_package", ""))
     return (package.replace("\\", "/").lower(),
             source.replace("\\", "/").lower(), asset.lower())
+
+
+def switch_definition(group):
+    states = switch_states(group)
+    if len(states) < 2:
+        raise ValueError('切换组 %s 至少需要两个状态（允许空状态）' % group.name)
+    defaults = [index for index, state in enumerate(states) if state.get('eiem_default')]
+    if len(defaults) != 1:
+        raise ValueError('请为切换组 %s 指定一个初始状态' % group.name)
+    values = switch_state_values(group)
+    key = validate_switch_key(group.get('eiem_key', ''))
+    identity = author_identity(group, bpy.data.collections)
+    imported = group.get('eiem_runtime_switch_variable', '')
+    if imported and any(peer != group and peer.get('eiem_runtime_switch_variable') == imported
+                        for peer in bpy.data.collections):
+        raise ValueError('多个切换组使用同一个 INI 变量：' + imported)
+    return group, states, values[defaults[0]], key, imported or '$switch_' + identity
+
+
+def switch_record(definition):
+    group, states, default, key, variable = definition
+    return dict(variable=variable, label=group.name, key=key, stateCount=len(states),
+                stateValues=switch_state_values(group), default=default)
 
 
 def plan_switch_export(mesh_objects, scene=None, include_switches=True, target=None):
@@ -616,22 +649,12 @@ def plan_switch_export(mesh_objects, scene=None, include_switches=True, target=N
     for group in groups:
         if group not in used_groups:
             continue
-        states = switch_states(group)
-        if include_switches and len(states) < 2:
-            raise ValueError(
-                "切换组 %s 至少需要两个状态（允许空状态）" % group.name)
-        defaults = [index for index, state in enumerate(states)
-                    if state.get("eiem_default")]
-        if len(defaults) != 1:
-            raise ValueError("请为切换组 %s 指定一个初始状态" % group.name)
         if not include_switches:
             continue
-        key = validate_switch_key(group.get("eiem_key", ""))
-        group_identity = author_identity(group, bpy.data.collections)
-        variable = "$switch_" + group_identity
+        definition = switch_definition(group)
+        _, states, _, _, variable = definition
         state_values = switch_state_values(group)
-        group_defs.append(
-            (group, states, state_values[defaults[0]], key, variable))
+        group_defs.append(definition)
         for obj in switch_members(group):
             if obj not in selected or obj in hidden:
                 continue

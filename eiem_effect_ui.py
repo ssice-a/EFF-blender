@@ -596,7 +596,11 @@ class Draw:
         for module in modules:self.module(layout,module)
     def renderer(self,layout):
         body=layout
-        hint(body,'Billboard / Mesh 是 m_RenderMode 的渲染方式；贴图由 m_Materials 中的 Material 引用。')
+        data=self.edit.value(self.identity)
+        if 'm_Materials' in data and not data['m_Materials']:
+            hint(body,'未绑定粒子材质。展开「材质」，添加一项并按游戏逻辑路径绑定。',icon='INFO')
+        else:
+            hint(body,'Billboard / Mesh 是 m_RenderMode 的渲染方式；贴图由 m_Materials 中的 Material 引用。')
         mode=int(self.live(['m_RenderMode']))
         if mode==4:
             row=body.row(align=True)
@@ -612,7 +616,7 @@ class Draw:
             hint(body,'用右侧吸管从视图或大纲选择 Mesh，也可点击下拉列表搜索；留空使用原生 Mesh 引用。')
             body.label(text='旋转围绕物体原点；选取时采用当前位置与朝向，之后可独立调整发射器。')
             body.label(text='支持场景 EFF 材质、多材质槽、无 UV 网格及静态修改器。')
-        fields=[key for key in self.edit.value(self.identity) if key not in self.api.document.LOCKED]
+        fields=[key for key in data if key not in self.api.document.LOCKED]
         source_meshes=[key for key in fields if key in ('m_Mesh','m_Mesh1','m_Mesh2','m_Mesh3')] if mode==4 else []
         self.fields(body,[],[key for key in fields if key not in source_meshes])
         if source_meshes:

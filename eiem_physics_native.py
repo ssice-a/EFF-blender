@@ -2218,6 +2218,7 @@ def draw_curve_distribution(layout, obj, parameter, enabled=True):
         layout.label(text="曲线数据尚未建立", icon="ERROR")
         return
     state = obj.eiem_native_physics
+    mesh_cloth = AUTHOR.editor.cloth_type(obj) == AUTHOR.document.MESH_CLOTH
     points = curve_mapping_points(node)
     root, tip = curve_mapping_endpoints(node)
     controls = layout.column()
@@ -2242,7 +2243,7 @@ def draw_curve_distribution(layout, obj, parameter, enabled=True):
         editor = controls.column()
         editor.enabled = bool(enabled)
         keys = editor.box()
-        keys.label(text="0 为固定起点，1 为组内最长基线末端")
+        keys.label(text="深度由游戏布料代理计算" if mesh_cloth else "0 为固定起点，1 为组内最长基线末端")
         for index, point in enumerate(points):
             point_box = keys.box()
             header = point_box.row(align=True)
@@ -2253,9 +2254,9 @@ def draw_curve_distribution(layout, obj, parameter, enabled=True):
                 op.action, op.parameter, op.index = "DELETE", parameter, index
             values = point_box.row(align=True)
             if 0 < index < len(points) - 1:
-                values.prop(point, "location", index=0, text="链位置")
+                values.prop(point, "location", index=0, text="深度")
             else:
-                values.label(text="链位置 %.4g" % point.location.x)
+                values.label(text="深度 %.4g" % point.location.x)
             values.prop(point, "location", index=1, text="倍率")
         add = editor.row(align=True)
         add.prop(state, "new_curve_key_position", text="新关键点位置")

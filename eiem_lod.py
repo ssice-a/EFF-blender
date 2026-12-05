@@ -1,5 +1,6 @@
 """LOD discovery and export planning independent of Blender UI."""
 
+import json
 import re
 from collections import defaultdict
 
@@ -245,6 +246,22 @@ def _prefab_lods(obj, source_level, candidates):
 
 def _lod_targets(obj, candidates):
     source_level = mesh_lod_level(obj)
+    if source_level is not None and obj.get('eiem_format3_import'):
+        declared = json.loads(obj.data.get('eiem_target_lods_json', '[]'))
+        by_level = defaultdict(set)
+        for row in declared:
+            by_level[row['level']].add((row['path'], row['asset']))
+        if by_level.get(source_level) == {_mesh_identity(obj)} and all(
+                len(identities) == 1 for identities in by_level.values()):
+            # A runtime package has no EFFSOURCE manifest alongside its Mesh.
+            # Its Replace rule already identifies the target at each level.
+            targets = {}
+            for level, identities in by_level.items():
+                (path, asset), = identities
+                targets[level] = _SourceMesh(obj.get('eiem_author_package', ''),
+                                            {'logicalPath': path, 'name': asset})
+            targets[source_level] = obj
+            return targets
     if _mesh_lod_is_independent_of_render(obj):
         return {source_level: obj}
     targets = _prefab_lods(obj, source_level, candidates)

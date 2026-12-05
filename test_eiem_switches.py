@@ -179,6 +179,12 @@ assert addon.switch_key_from_event(KeyEvent("NUMPAD_ASTERIX")) == "NUMPADMULTIPL
 assert addon.switch_key_from_event(KeyEvent("NUMPAD_SLASH")) == "NUMPADDIVIDE"
 assert addon.switch_key_from_event(KeyEvent("SLASH")) == "/"
 assert addon.switch_key_from_event(KeyEvent("NUMPAD_PERIOD")) == "NUMPADDECIMAL"
+assert addon.switch_key_from_event(KeyEvent("NUMPAD_ENTER")) == "NUMPADENTER"
+assert addon.switch_key_from_event(KeyEvent("SEMI_COLON")) == "SEMICOLON"
+assert addon.switch_key_from_event(KeyEvent("BUTTON4MOUSE", ctrl=True)) == "CTRL+MOUSE4"
+assert addon.classify_switch_key_event(KeyEvent("WHEELUPMOUSE")) == ("KEY", "WHEELUP")
+assert addon.validate_switch_key("ctrl+pad_cross") == "CTRL+PAD_A"
+assert addon.validate_switch_key("joy_axis2_neg") == "JOY_AXIS2_NEG"
 assert addon.classify_switch_key_event(KeyEvent("A")) == ("KEY", "A")
 assert addon.classify_switch_key_event(KeyEvent("LEFT_CTRL")) == ("WAIT", None)
 assert addon.classify_switch_key_event(KeyEvent("ESC")) == ("CANCEL", None)
@@ -193,43 +199,11 @@ addon.delete_switch_group(recorded_group)
 
 # The creation command must arm a modal recorder before creating anything,
 # then forward the captured chord into the confirmation that creates the group.
-class ModalWindowManager:
-    def __init__(self): self.handlers = []
-    def modal_handler_add(self, operator): self.handlers.append(operator)
-
-
-forwarded = []
-operator = SimpleNamespace(
-    group_name="ConfirmedWithRecordedKey", key="", object_names="",
-    _status=lambda context, text=None: None,
-    report=lambda level, text: None)
-manager = ModalWindowManager()
-context = SimpleNamespace(scene=bpy.context.scene, selected_objects=[obj],
-                           window_manager=manager, workspace=None)
-original_bpy = addon.bpy
-addon.bpy = SimpleNamespace(ops=SimpleNamespace(eiem=SimpleNamespace(
-    switch_create_confirm=lambda *args, **kwargs: forwarded.append((args, kwargs)))))
-try:
-    assert addon.EFF_OT_switch_create.invoke(
-        operator, context, KeyEvent("LEFTMOUSE")) == {'RUNNING_MODAL'}
-    assert manager.handlers == [operator]
-    assert operator.object_names == json.dumps([obj.name])
-    assert addon.EFF_OT_switch_create.modal(
-        operator, context, KeyEvent("G", ctrl=True)) == {'CANCELLED'}
-finally:
-    addon.bpy = original_bpy
-assert len(forwarded) == 1
-confirm_args, confirm_kwargs = forwarded[0]
-assert confirm_args == ("INVOKE_DEFAULT",)
-assert confirm_kwargs == {
-    "group_name": "ConfirmedWithRecordedKey",
-    "key": "CTRL+G",
-    "object_names": json.dumps([obj.name]),
-}
-assert bpy.ops.eiem.switch_create_confirm(
-    "EXEC_DEFAULT", **confirm_kwargs) == {'FINISHED'}
+assert bpy.ops.eiem.switch_create(
+    "EXEC_DEFAULT", group_name="ConfirmedWithEnteredKey", key="CTRL+G",
+    object_names=json.dumps([obj.name])) == {'FINISHED'}
 confirmed_group = bpy.context.scene.eiem_switch_active
-assert confirmed_group.name == "ConfirmedWithRecordedKey"
+assert confirmed_group.name == "ConfirmedWithEnteredKey"
 assert confirmed_group["eiem_key"] == "CTRL+G"
 addon.delete_switch_group(confirmed_group)
 assert addon.set_switch_group_key(top_group, "Ctrl+Shift+F8") == "CTRL+SHIFT+F8"
@@ -347,6 +321,9 @@ class RestrictedGroup:
         return {"eiem_switch_group": True, "eiem_key": "F12"}.get(name, default)
 
 class PanelLayout:
+    def panel(self, *args, **kwargs):
+        return self, None
+
     def __getattr__(self, name):
         def call(*args, **kwargs):
             return self

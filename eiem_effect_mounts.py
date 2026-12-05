@@ -7,7 +7,8 @@ from mathutils import Matrix, Quaternion, Vector
 
 def eligible(obj):
     return obj.type == 'EMPTY' and not any(obj.get(k) for k in
-        ('eff_effect_id', 'eff_effect_node', 'eff_effect_resource', 'eff_identity', 'eff_preview', 'eff_effect_root', 'eff_source_identity'))
+        ('eff_effect_id', 'eff_effect_node', 'eff_effect_resource', 'eff_identity', 'eff_preview',
+         'eff_effect_root', 'eff_source_identity', 'eff_effect_curve_projection'))
 
 
 def linked_effects(obj):

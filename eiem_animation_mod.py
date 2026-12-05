@@ -15,10 +15,11 @@ else:
 
 
 def selection(context, addon):
-    """An armature-only selection exports an animation Mod."""
+    """Select an animation Mod from armatures and optional effect roots."""
     selected = list(context.selected_objects)
     rigs = {obj for obj in selected if obj.type == 'ARMATURE'}
-    if not rigs or any(obj.type != 'ARMATURE' for obj in selected):
+    if not rigs or any(not addon.effect_editor.export_roots([obj])
+                       for obj in selected if obj not in rigs):
         return None
     native = {rig for rig in rigs if rig.get('eiem_author_package')
               and any(addon.is_source_bone(bone) for bone in rig.data.bones)}
@@ -75,8 +76,6 @@ def _motion_basis(rig, game_rig, basis):
 @dataclass(frozen=True)
 class Export:
     target: object
-    label: str
-    sample_rate: int
     visibility_key: str
     additive: bool
     source_meshes: tuple = ()
@@ -111,9 +110,6 @@ class Export:
             for clip in obj.data.eiem_shape_animations:
                 if clip.identity:
                     groups.setdefault(clip.identity, ({}, {}))[1][obj.data] = clip
-        if not groups:
-            scope, bones, shapes = self.current_actions(addon, meshes, records_by_rig)
-            groups[scope.identity] = (bones, shapes)
         bone_tracks = []
         shape_tracks = {obj.as_pointer(): [] for obj in meshes}
         for identity, (bones, shapes) in sorted(groups.items()):
@@ -141,32 +137,8 @@ class Export:
                         track['clock'] = 'clip'
                     shape_tracks[pointer].extend(tracks)
         if not bone_tracks and not any(shape_tracks.values()):
-            raise ValueError('请启用至少一个含骨骼、表情或形态键的动作组')
+            raise ValueError('请在「动画」中加入并启用属于所选骨架或网格的骨骼、表情或形态键动画')
         return bone_tracks, shape_tracks, {key: list(rows.values()) for key, rows in controls.items()}
-
-    def current_actions(self, addon, meshes, records_by_rig):
-        model = addon.shape_animation
-        rows = model.selected_channel_plan(
-            [*records_by_rig, *meshes], allow_external=True, include_materials=False)
-        if not rows:
-            raise ValueError('所选骨架和网格没有已绑定的动作关键帧')
-        identity = addon.native_export.token(self.label).replace('-', '_').replace('.', '_')
-        identity = 'Selected_' + identity[:65]
-        start = min(row['start'] for row in rows)
-        end = max(row['end'] for row in rows)
-        scope = SimpleNamespace(label=self.label, runtime_id=identity, identity=identity,
-            start=start, end=max(end, start + 1), loop=True, autoplay=False, enabled=True,
-            speed=1., speed_variable='', sample_rate=self.sample_rate, hotkey='')
-        bone_clips, shape_clips = {}, {}
-        for row in rows:
-            owner = row['owner']
-            descriptor = row['descriptor'][0]
-            member = SimpleNamespace(**vars(scope), action=descriptor.action, slot_handle=descriptor.slot_handle)
-            if row['kind'] == 'BONE':
-                bone_clips[owner] = member
-            else:
-                shape_clips[owner.data] = member
-        return scope, bone_clips, shape_clips
 
 
 def _bone_samples(addon, game_rig, records_by_rig, clips, scope, skeleton_ids,

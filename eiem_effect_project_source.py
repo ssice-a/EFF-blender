@@ -39,7 +39,7 @@ def pack(state, source):
     return text
 
 
-def _cache_root():
+def cache_root():
     return Path(bpy.utils.user_resource('DATAFILES')).resolve() / 'eiem' / 'effect-project-sources'
 
 
@@ -47,7 +47,7 @@ def restore(state, text):
     digest = text.get('eff_effect_source_digest', '')
     archive = base64.b64decode(text.as_string().replace('\n', ''), validate=True)
     document.require(document.digest(archive) == digest, '工程内的 EFF 特效来源数据已损坏')
-    source = eiem_format.materialize_effect_source(archive, _cache_root())
+    source = eiem_format.materialize_effect_source(archive, cache_root())
     document.require(_matches(state, source), '工程内的 EFF 特效来源与当前特效不一致')
     state['source'] = str(source)
 
@@ -56,7 +56,7 @@ def ensure(root, state, *, migrate=False):
     """Restore a missing local compiler input without consulting any game index."""
     text = root.get(SOURCE_KEY)
     if text:
-        expected = _cache_root() / text.get('eff_effect_source_digest', '').lower()
+        expected = cache_root() / text.get('eff_effect_source_digest', '').lower()
         if state.get('source') != str(expected) or not _cache_present(expected, check_files=migrate):
             restore(state, text)
         return

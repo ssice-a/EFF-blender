@@ -10,10 +10,14 @@ import bpy
 
 addon_path, evidence, output = map(Path, sys.argv[sys.argv.index("--")+1:])
 faulthandler.dump_traceback_later(45, repeat=True)
-spec = importlib.util.spec_from_file_location("eiem_native_test", addon_path)
-addon = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = addon
-spec.loader.exec_module(addon); addon.register()
+spec = importlib.util.spec_from_file_location(
+    "eiem_native_test", addon_path.with_name("__init__.py"),
+    submodule_search_locations=[str(addon_path.resolve().parent)])
+package = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = package
+spec.loader.exec_module(package)
+addon = package.eiem_blender_addon
+addon.register()
 native = addon.physics_authoring.native
 output.mkdir(parents=True, exist_ok=True)
 payload = native.source.read_evidence(evidence)
@@ -378,10 +382,11 @@ meshes, armatures = addon.selected_eiem_resources()
 assert meshes == [obj] and armatures == []
 # This fixture has a synthetic Mesh without native source evidence. Production
 # export requires a real source package; keep this test focused on selection
-# isolation and exercise its early Physics rejection below.
+# isolation and verify that a rejected export leaves the destination intact.
 
 # Native v2 remains an authoring/reference graph and cannot enter a runtime Mod.
-# Reject it before changing the destination; standalone author export remains.
+# Standalone source export was exercised above. This synthetic Mesh has no
+# source baseline and is rejected before Physics assembly.
 modifier = obj.modifiers.new("EFF Armature", "ARMATURE"); modifier.object = rig
 root_bone = native.rig_paths(rig)[""]
 obj.vertex_groups.new(name=root_bone.name).add([0,1,2],1.0,"REPLACE")
@@ -395,7 +400,7 @@ try:
     addon.export_package(destination, [obj], [], physics_objects=[objects[0]])
     raise AssertionError("unsupported runtime Physics export succeeded")
 except ValueError as error:
-    assert "Physics" in str(error)
+    assert "source/manifest.json" in str(error)
 assert (destination / "mod.ini").read_text(encoding="utf-8") == "existing author work"
 assert not list(destination.rglob("*.physics"))
 

@@ -21,6 +21,7 @@ try:
     # Import the real editor Action shape used by the UV-angle controls. The
     # scalar angle must become the four-component Shader rotation matrix track.
     rotation=bpy.data.materials.new('UV rotation fixture');rotation['eiem_source']='assets/vfx.mat'
+    rotation['eiem_shader']='HGRP/CharacterNPR_VFX'
     rotation['eiem_float._MainTexUVRotate']='0';rotation['eiem_value4._MainTexUVRotateMat']='1,0,0,1'
     row=rotation.eiem_editor_values.add();row.name=row.key='eiem_float._MainTexUVRotate'
     for frame,value in [(0,0),(100,360)]:row.scalar=value;row.keyframe_insert(data_path='scalar',frame=frame)
@@ -43,8 +44,15 @@ try:
     variable=by_component[0]['variable']
     assert variable=='$mat_'+rotation_group+'_MaterialRotation_MainTexUVRotateMat_0'
     assert variable.isascii() and '____' not in variable
-    try:addon.shape_animation.start_preview(bpy.context,rotation_clip);raise AssertionError('Material-only clip accepted by shape/bone preview')
-    except ValueError as error:assert '没有形态键' in str(error)
+    obj.data.materials.append(rotation)
+    source_action=rotation.animation_data.action
+    addon.shape_animation.start_preview(bpy.context,rotation_clip)
+    bpy.context.scene.frame_set(51)
+    angle=rotation.eiem_editor_values[0].scalar
+    assert abs(angle-180)<1e-4,angle
+    assert abs(float(rotation['eiem_value4._MainTexUVRotateMat'].split(',')[0])+1)<1e-6
+    addon.shape_animation.stop_preview(bpy.context)
+    assert rotation.animation_data.action==source_action
     addon.shape_animation.remove_group(rotation_group)
     assert not rotation.eiem_material_animations
     auto=bpy.data.materials.new('Automatic material Action fixture');auto['eiem_source']='assets/vfx.mat'
@@ -58,26 +66,31 @@ try:
     assert auto_clip.identity in {clip.identity for clip in addon.shape_animation.all_groups()}
     assert len(addon.material_animation.export_clips(auto,'MaterialAutomatic',addon)[0]['targets'])==4
     bpy.context.scene.eiem_animation_group=auto_clip.identity;auto_clip.start=20;auto_clip.end=60
-    assert bpy.ops.eiem.shape_animation(use_range=True)=={'FINISHED'}
+    assert bpy.ops.eiem.animation(operation='FIT_RANGE',identity=auto_clip.identity)=={'FINISHED'}
     assert (auto_clip.start,auto_clip.end)==(0,100)
     # Exercise the unified panel with a material-only group as its active clip.
     # The layout reads real RNA properties so a missing shared UI field fails
     # even when the animation exporter itself accepts the material tracks.
     class PanelLayout:
-        def __init__(self):self.properties=[]
+        def __init__(self):self.properties=[];self.operators=[]
         def row(self,**kwargs):return self
         def box(self):return self
+        def menu(self,*args,**kwargs):pass
         def label(self,**kwargs):pass
         def separator(self):pass
-        def operator(self,*args,**kwargs):return SimpleNamespace()
+        def operator(self,name,**kwargs):
+            op=SimpleNamespace();self.operators.append((name,op));return op
         def prop(self,data,name,**kwargs):
             getattr(data,name)
             assert name in data.bl_rna.properties,(data,name)
             self.properties.append(name)
     layout=PanelLayout()
-    panel=SimpleNamespace(layout=layout)
-    addon.shape_animation.EFF_PT_shape_animation.draw(panel,bpy.context)
+    model=addon.shape_animation
+    model.animation_ui.draw_clip(layout,bpy.context,model,auto_clip)
     assert {'speed','sample_rate'}<=set(layout.properties)
+    assert any(name=='eiem.animation_preview' for name,_ in layout.operators)
+    assert any(name=='eiem.animation' and op.operation=='EDIT' for name,op in layout.operators
+               if hasattr(op,'operation'))
     assert 'advanced' not in layout.properties
     assert not hasattr(bpy.types,'EFF_PT_material_animation')
     # Legacy material tracks may have an Action but no persisted binding flag
@@ -103,8 +116,8 @@ try:
     legacy_clip.kind='FLOAT';legacy_clip.action=legacy_action
     legacy_clip.source_bound=False;legacy_clip.slot_handle=0
     bpy.context.scene.eiem_animation_group=legacy_clip.identity
-    legacy_layout=PanelLayout();panel.layout=legacy_layout
-    addon.shape_animation.EFF_PT_shape_animation.draw(panel,bpy.context)
+    legacy_layout=PanelLayout()
+    model.animation_ui.draw_clip(legacy_layout,bpy.context,model,legacy_clip)
     legacy_channels=addon.shape_animation.action_channels(legacy_clip.identity)
     assert len(legacy_channels)==1 and legacy_channels[0]['action']==legacy_action
     assert legacy_channels[0]['owner']==legacy and legacy_channels[0]['name']=='_EmissionBrightness'
@@ -153,6 +166,24 @@ try:
     multi.animation_data.action=None
     assert len(addon.material_animation.export_clips(multi,'Multi',addon))==2
     action,slot,clip=sources[0]
+    scene=bpy.context.scene
+    obj.data.materials.append(multi)
+    scene.eiem_animation_group=clip.identity
+    scene.frame_set(17,subframe=.25)
+    row.scalar=5
+    assert bpy.ops.eiem.animation_preview()=={'FINISHED'}
+    assert abs(multi.eiem_editor_values[0].scalar-1)<1e-6
+    scene.frame_set(101)
+    assert abs(multi.eiem_editor_values[0].scalar-2)<1e-6
+    assert bpy.ops.eiem.animation_preview(stop=True)=={'FINISHED'}
+    assert multi.animation_data.action is None and abs(multi.eiem_editor_values[0].scalar-5)<1e-6
+    assert (scene.frame_current,scene.frame_subframe)==(17,.25)
+    assert bpy.ops.eiem.animation(operation='EDIT')=={'FINISHED'}
+    assert multi.animation_data.action==action and multi.animation_data.action_slot==slot
+    assert bpy.ops.eiem.animation_preview()=={'FINISHED'}
+    addon.shape_animation.stop_preview_before_scene_change(None)
+    assert multi.animation_data.action==action and multi.animation_data.action_slot==slot
+    assert addon.shape_animation.EFF_OT_animation_preview._saved is None
     for layer in action.layers:
         for strip in layer.strips:
             bag=strip.channelbag(slot)

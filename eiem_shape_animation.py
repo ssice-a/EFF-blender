@@ -7,7 +7,7 @@ import sys
 from types import SimpleNamespace
 import bpy
 from mathutils import Matrix, Quaternion, Vector
-from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 if __package__:
     from . import eiem_animation_ui as animation_ui, eiem_vmd_face, eiem_vmd_retarget
 else:
@@ -90,15 +90,27 @@ def bone_group_members(identity):
         if clips: members.append((obj,clips[0]))
     return members
 
-def all_groups():
+def object_materials(obj):
+    if obj.type == 'MESH':
+        yield from (slot.material for slot in obj.material_slots if slot.material)
+        for switch in obj.eiem_material_switches:
+            yield from (option.material for option in switch.options if option.material)
+
+
+def all_groups(scene=None):
+    objects = bpy.data.objects if scene is None else scene.objects
+    meshes = bpy.data.meshes if scene is None else {obj.data for obj in objects if obj.type == 'MESH'}
+    materials = bpy.data.materials if scene is None else {
+        material for obj in objects for material in object_materials(obj)
+    }
     groups={}
-    for mesh in bpy.data.meshes:
+    for mesh in meshes:
         for clip in getattr(mesh,'eiem_shape_animations',()):
             if clip.identity and clip.identity not in groups: groups[clip.identity]=clip
-    for obj in bpy.data.objects:
+    for obj in objects:
         for clip in getattr(obj,'eiem_bone_animations',()):
             if clip.identity and clip.identity not in groups: groups[clip.identity]=clip
-    for material in bpy.data.materials:
+    for material in materials:
         for clip in getattr(material,'eiem_material_animations',()):
             if clip.identity and clip.identity not in groups: groups[clip.identity]=clip
     return sorted(groups.values(),key=lambda c:(c.label.casefold(),c.identity))
@@ -106,6 +118,13 @@ def all_groups():
 def material_group_members(identity):
     return [(material,clip) for material in sorted(bpy.data.materials,key=lambda item:item.name.casefold())
             for clip in getattr(material,'eiem_material_animations',()) if clip.identity==identity]
+
+
+def material_group_tracks(identity, members):
+    for material in dict.fromkeys(material for material, _ in members):
+        for member, track in _addon.material_animation.action_tracks(material, strict=False):
+            if member.identity == identity:
+                yield material, member, track
 
 
 def source_actions(identity):
@@ -132,18 +151,17 @@ def action_channels(identity):
             if kind=='BONE':
                 for name in face_curves(owner,clip):
                     rows.append(dict(kind='FACE',owner=owner,clip=clip,name=name,action=clip.action))
-    for material in dict.fromkeys(m for m,_clip in material_group_members(identity)):
-        animation=material.animation_data
-        for clip,track in _addon.material_animation.action_tracks(material,strict=False):
-            if clip.identity!=identity:continue
-            name=track['source_key'].split('.',1)[-1] or track['property']
-            binding=_addon.material_animation.resolve_source_action(material,clip)
-            rows.append(dict(kind='MATERIAL',owner=material,clip=clip,name=name,
-                             action=binding[0] if binding else None))
+    for material,clip,track in material_group_tracks(identity,material_group_members(identity)):
+        name=track['source_key'].split('.',1)[-1] or track['property']
+        binding=_addon.material_animation.resolve_source_action(material,clip)
+        rows.append(dict(kind='MATERIAL',owner=material,clip=clip,name=name,
+                         action=binding[0] if binding else None))
     return rows
 
-def selected_channel_plan(objects,identity='',source_action=None,allow_external=False,include_materials=True):
+def selected_channel_plan(objects,identity='',source_action=None):
     """Validate all selected channel sources before changing any animation."""
+    from . import eiem_effect_mounts
+
     objects=list(objects);plan=[]
     shape_members={owner.data.as_pointer():clip for owner,clip in group_members(identity)} if identity else {}
     bone_members={owner.as_pointer():clip for owner,clip in bone_group_members(identity)} if identity else {}
@@ -151,7 +169,7 @@ def selected_channel_plan(objects,identity='',source_action=None,allow_external=
         keys=obj.data.shape_keys;animation=keys.animation_data if keys else None
         if (animation and animation.action
                 and (source_action is None or animation.action==source_action)):
-            descriptor=current_descriptor(obj,allow_external=allow_external)
+            descriptor=current_descriptor(obj,allow_external=True)
             existing=shape_members.get(obj.data.as_pointer())
             if existing and (existing.action!=descriptor[0].action or existing.slot_handle!=descriptor[0].slot_handle):
                 raise ValueError(obj.name+' 在此动画组已有其他形态键 Action')
@@ -163,7 +181,8 @@ def selected_channel_plan(objects,identity='',source_action=None,allow_external=
                              action=descriptor[0].action,start=descriptor[2],end=descriptor[3]))
     for obj in dict.fromkeys(objects):
         animation=obj.animation_data
-        if (obj.type in {'ARMATURE','EMPTY'} and animation and animation.action
+        if ((obj.type == 'ARMATURE' or eiem_effect_mounts.eligible(obj))
+                and animation and animation.action
                 and (source_action is None or animation.action==source_action)):
             descriptor=current_bone_descriptor(obj)
             existing=bone_members.get(obj.as_pointer())
@@ -175,8 +194,8 @@ def selected_channel_plan(objects,identity='',source_action=None,allow_external=
             plan.append(dict(kind='BONE',owner=obj,descriptor=descriptor,
                              existing=existing,new_channels=added,
                              action=descriptor[0].action,start=descriptor[2],end=descriptor[3]))
-    materials={slot.material for obj in objects if include_materials and obj.type=='MESH'
-               for slot in obj.material_slots if slot.material}
+    materials = (bpy.data.materials if source_action is not None else
+                 {material for obj in objects for material in object_materials(obj)})
     for material in sorted(materials,key=lambda item:item.name.casefold()):
         if not material.animation_data or not material.animation_data.action:continue
         if source_action is not None and material.animation_data.action!=source_action:continue
@@ -237,15 +256,15 @@ def apply_channel_plan(plan,identity,settings):
     finally:_syncing=previous_syncing
 
 def create_action(objects,source_action=None,*,new_group=False):
-    plan=selected_channel_plan(objects,source_action=source_action,allow_external=True)
-    if not plan:raise ValueError('所选对象没有可加入的 Action 关键帧')
+    plan=selected_channel_plan(objects,source_action=source_action)
+    if not plan:raise ValueError('请将 Action 绑定到骨架、形态键、EFF 材质或特效挂点，并确认有可导出的关键帧')
     if new_group:return create_action_from_plan(plan)
     actions={row['action'] for row in plan}
     existing=[clip for clip in all_groups() if actions & source_actions(clip.identity)]
     if len(existing)>1:raise ValueError('所选 Action 已属于多个动画组，请先选择要添加到的动画组')
     if existing:
         clip=existing[0]
-        plan=selected_channel_plan(objects,clip.identity,source_action=source_action,allow_external=True)
+        plan=selected_channel_plan(objects,clip.identity,source_action=source_action)
         if plan:apply_channel_plan(plan,clip.identity,group_settings(clip))
         return clip
     return create_action_from_plan(plan)
@@ -265,7 +284,7 @@ def create_action_from_plan(plan,sample_rate=60,frame_range=None):
     return next(clip for clip in all_groups() if clip.identity==identity)
 
 def add_action_channels(clip,objects):
-    plan=selected_channel_plan(objects,clip.identity,allow_external=True)
+    plan=selected_channel_plan(objects,clip.identity)
     if not plan:return 0
     return apply_channel_plan(plan,clip.identity,group_settings(clip))
 
@@ -280,10 +299,22 @@ def bind_source_actions(identity):
         slot=next((slot for slot in action.slots if slot.handle==member.slot_handle),None) if action else None
         if not target or not slot:raise ValueError('源 Action 或插槽已丢失')
         planned.append((target,action,slot))
+    material_bindings={}
+    for material,member,_ in material_group_tracks(identity,material_group_members(identity)):
+        action,handle=_addon.material_animation.resolve_source_action(material,member)
+        binding=(action,handle)
+        if material_bindings.setdefault(material,binding)!=binding:
+            raise ValueError(material.name+' 在此组使用了多个源 Action 或插槽，请在材质上分别编辑')
+    for material,(action,handle) in material_bindings.items():
+        slot=next((slot for slot in action.slots if slot.handle==handle),None) if handle else None
+        if not slot and not hasattr(action,'fcurves'):
+            raise ValueError(material.name+' 的源 Action 插槽已丢失')
+        planned.append((material,action,slot))
+    if not planned:raise ValueError('此组没有可编辑的源 Action')
     for target,action,slot in planned:
         animation=target.animation_data_create()
         animation.action=action
-        animation.action_slot=slot
+        if slot:animation.action_slot=slot
 
 def action_source_objects(action):
     """Find real users of an Action; resolving bindings is an explicit UI action."""
@@ -292,7 +323,6 @@ def action_source_objects(action):
         targets=[obj]
         if obj.type=='MESH':
             if obj.data.shape_keys:targets.append(obj.data.shape_keys)
-            targets.extend(slot.material for slot in obj.material_slots if slot.material)
         if any(target.animation_data and target.animation_data.action==action for target in targets):
             result.append(obj)
     return result
@@ -322,10 +352,10 @@ def active_clip(context, groups=None):
     obj=context.object
     if not identity and obj and obj.type=='MESH':
         clips=obj.data.eiem_shape_animations;index=obj.data.eiem_shape_animation_index
-        if 0<=index<len(clips): return clips[index]
+        if 0<=index<len(clips) and any(clip.identity==clips[index].identity for clip in groups):return clips[index]
     if not identity and obj and obj.type in {'ARMATURE','EMPTY'}:
         clips=obj.eiem_bone_animations;index=obj.eiem_bone_animation_index
-        if 0<=index<len(clips): return clips[index]
+        if 0<=index<len(clips) and any(clip.identity==clips[index].identity for clip in groups):return clips[index]
     return groups[0] if groups else None
 
 def set_active_group(context,identity):
@@ -691,133 +721,57 @@ class EFF_PG_bone_animation(bpy.types.PropertyGroup):
     hotkey: StringProperty(name='游戏快捷键',update=sync_settings)
     channels: CollectionProperty(type=EFF_PG_animation_channel)
 
-class EFF_OT_shape_animation(bpy.types.Operator):
-    bl_idname='eiem.shape_animation';bl_label='从所选网格/骨架创建动画组';bl_options={'REGISTER','UNDO','INTERNAL'}
-    remove: BoolProperty(default=False)
-    refresh: BoolProperty(default=False)
-    use_range: BoolProperty(default=False)
-    target_name: StringProperty()
-    def execute(self,context):
-        try:
-            clip=active_clip(context)
-            if self.remove:
-                stop_preview(context)
-                if not clip: raise ValueError('请先选择播放组')
-                remove_group(clip.identity);groups=all_groups();context.scene.eiem_animation_group=groups[0].identity if groups else ''
-            elif self.use_range:
-                if not clip: raise ValueError('请先选择播放组')
-                frames=[p.co.x for member,c in group_members(clip.identity)
-                        for curve in shape_curves(member,c).values() for p in curve.keyframe_points]
-                frames.extend(p.co.x for member,c in bone_group_members(clip.identity)
-                              for curves_for_bone in bone_curves(member,c).values()
-                              for curve in curves_for_bone for p in curve.keyframe_points)
-                for material,track in material_group_members(clip.identity):
-                    if not track.source_path:continue
-                    binding=_addon.material_animation.resolve_source_action(material,track)
-                    if binding is None:continue
-                    source,slot_handle=binding
-                    curves=[curve for curve in _addon.material_animation.action_curves(material,source,slot_handle)
-                            if curve.data_path==track.source_path]
-                    frames.extend(point.co.x for curve in curves for point in curve.keyframe_points)
-                if not frames:raise ValueError('所选动作没有动画关键帧')
-                clip.start=min(frames);clip.end=max(max(frames),clip.start+1)
-            elif self.refresh:
-                if not clip: raise ValueError('请先选择播放组')
-                obj=next((o for o,c in group_members(clip.identity) if o.name==self.target_name),None) if self.target_name else context.object
-                if not obj or obj.type!='MESH': raise ValueError('请选择要读取频道的组内网格')
-                local=member_clip(clip.identity,obj)
-                if not local: raise ValueError('网格不在当前播放组')
-                found=shape_curves(obj,local);local.channels.clear()
-                for name in found: item=local.channels.add();item.name=name
-            else:
-                stop_preview(context)
-                clip=create_group(context.selected_objects);set_active_group(context,clip.identity)
-            return {'FINISHED'}
-        except (ValueError,IndexError,AttributeError) as error: self.report({'ERROR'},str(error));return {'CANCELLED'}
+def fit_clip_range(clip):
+    frames = [point.co.x for obj, member in group_members(clip.identity)
+              for curve in shape_curves(obj, member).values()
+              for point in curve.keyframe_points]
+    for obj, member in bone_group_members(clip.identity):
+        tracks = bone_curves(obj, member)
+        frames.extend(point.co.x for curves_for_bone in tracks.values()
+                      for curve in curves_for_bone for point in curve.keyframe_points)
+        frames.extend(point.co.x for curve in face_curves(obj, member).values()
+                      for point in curve.keyframe_points)
+    for _material, _member, track in material_group_tracks(clip.identity, material_group_members(clip.identity)):
+        frames.extend(point.co.x for curve in track['curves'].values()
+                      for point in curve.keyframe_points)
+    if not frames:
+        raise ValueError('当前动画没有关键帧')
+    clip.start = min(frames)
+    clip.end = max(max(frames), clip.start + 1)
 
-class EFF_OT_animation_key(bpy.types.Operator):
-    bl_idname='eiem.animation_key';bl_label='录制动画按键';bl_options={'REGISTER','UNDO'}
-    def invoke(self,context,event):
-        clip=active_clip(context)
-        if not clip: return {'CANCELLED'}
-        self.identity=clip.identity;context.window_manager.modal_handler_add(self);context.workspace.status_text_set(text='按一个游戏快捷键；Esc 取消');return {'RUNNING_MODAL'}
-    def modal(self,context,event):
-        if event.value!='PRESS' or event.type in {'LEFT_CTRL','RIGHT_CTRL','LEFT_ALT','RIGHT_ALT','LEFT_SHIFT','RIGHT_SHIFT'}:return {'RUNNING_MODAL'}
-        if event.type=='ESC':context.workspace.status_text_set(text=None);return {'CANCELLED'}
-        try:
-            key=_addon.switch_key_from_event(event);key=_addon.validate_switch_key(key)
-            clip=next((c for c in all_groups() if c.identity==self.identity),None)
-            if not clip: context.workspace.status_text_set(text=None);return {'CANCELLED'}
-            clip.hotkey=key
-        except (ValueError,IndexError) as error:self.report({'WARNING'},str(error));return {'RUNNING_MODAL'}
-        context.workspace.status_text_set(text=None);return {'FINISHED'}
-
-
-class EFF_OT_animation_group_select(bpy.types.Operator):
-    bl_idname='eiem.animation_group_select';bl_label='选择 EFF 动作'
-    identity: StringProperty()
-    def execute(self,context):
-        try:set_active_group(context,self.identity);return {'FINISHED'}
-        except ValueError as error:self.report({'ERROR'},str(error));return {'CANCELLED'}
-
-class EFF_OT_animation_members(bpy.types.Operator):
-    bl_idname='eiem.animation_members';bl_label='形态动画组网格';bl_options={'REGISTER','UNDO','INTERNAL'}
-    operation: EnumProperty(items=[('ADD','加入选中网格',''),('SELECT','选中全部成员',''),('EDIT','编辑此网格',''),('REMOVE','移出播放组',''),('ADD_BONES','加入选中骨架/挂点',''),('EDIT_BONE','编辑此骨架',''),('REMOVE_BONE','移出此骨架','')])
-    target_name: StringProperty()
-    def execute(self,context):
-        try:
-            clip=active_clip(context)
-            if not clip: raise ValueError('请先选择播放组')
-            members=group_members(clip.identity)
-            bone_members=bone_group_members(clip.identity)
-            target=next((o for o,c in members if o.name==self.target_name),None)
-            bone_target=next((o for o,c in bone_members if o.name==self.target_name),None)
-            if self.operation=='ADD':
-                stop_preview(context)
-                count=add_members(clip,context.selected_objects)
-                self.report({'INFO'},'已加入 '+str(count)+' 个网格；共用当前播放范围')
-            elif self.operation=='SELECT':
-                targets={o.data.as_pointer() for o,c in members}
-                bone_targets={o.as_pointer() for o,c in bone_members}
-                for o in context.view_layer.objects:
-                    o.select_set((o.type=='MESH' and o.data.as_pointer() in targets) or
-                                 (o.type in {'ARMATURE','EMPTY'} and o.as_pointer() in bone_targets))
-            elif self.operation=='EDIT':
-                if not target or target.name not in context.view_layer.objects: raise ValueError('该网格不在当前视图层')
-                target.select_set(True);context.view_layer.objects.active=target
-                target.data.eiem_shape_animation_index=next(i for i,c in enumerate(target.data.eiem_shape_animations) if c.identity==clip.identity)
-            elif self.operation=='REMOVE':
-                if not target: raise ValueError('播放组网格已删除')
-                stop_preview(context);remove_member(target,clip.identity)
-            elif self.operation=='ADD_BONES':
-                stop_preview(context)
-                count=add_bone_members(clip,context.selected_objects)
-                self.report({'INFO'},'已加入 '+str(count)+' 个骨架；共用当前时间轴')
-            elif self.operation=='EDIT_BONE':
-                if not bone_target or bone_target.name not in context.view_layer.objects: raise ValueError('该骨架不在当前视图层')
-                bone_target.select_set(True);context.view_layer.objects.active=bone_target
-                bone_target.eiem_bone_animation_index=next(i for i,c in enumerate(bone_target.eiem_bone_animations) if c.identity==clip.identity)
-            elif self.operation=='REMOVE_BONE':
-                if not bone_target: raise ValueError('播放组骨架已删除')
-                stop_preview(context);remove_bone_member(bone_target,clip.identity)
-            return {'FINISHED'}
-        except (ValueError,IndexError,AttributeError,StopIteration) as error: self.report({'ERROR'},str(error));return {'CANCELLED'}
 
 def stop_preview(context):
     cls=EFF_OT_animation_preview;saved=cls._saved
     if not saved: return
     if context.screen and context.screen.is_animation_playing: bpy.ops.screen.animation_cancel(restore_frame=False)
+    live=[]
     for record in saved['members']:
-        target=record['target'];anim=target.animation_data
+        target=record['target']
+        try:
+            anim=target.animation_data
+        except ReferenceError:
+            continue
         if anim:
             anim.action=record['action']
             if record['action'] and record['slot']: anim.action_slot=record['slot']
         if not record['had_animation']: target.animation_data_clear()
+        live.append(record)
     scene=saved['scene'];scene.frame_start=saved['start'];scene.frame_end=saved['end'];scene.frame_set(saved['frame'],subframe=saved['subframe'])
-    for record in saved['members']:
+    for record in live:
         for key,value in record.get('values',()): key.value=value
         for bone,matrix in record.get('pose',()): bone.matrix_basis=matrix
+        for owner_path,property_name,value in record.get('properties',()):
+            try:
+                owner=record['target'].path_resolve(owner_path)
+            except ValueError:
+                continue  # The author removed this property during preview.
+            setattr(owner,property_name,value)
     bpy.data.actions.remove(saved['preview']);cls._saved=None
+
+
+@bpy.app.handlers.persistent
+def stop_preview_before_scene_change(*_args):
+    stop_preview(bpy.context)
 
 
 def copy_preview_curve(target, source, start, speed, source_frames):
@@ -868,7 +822,15 @@ def start_preview(context,clip):
         if not selected and not facial:continue
         if obj.as_pointer() in seen: raise ValueError('动画组重复包含同一对象：'+obj.name)
         seen.add(obj.as_pointer());planned_bones.append((obj,found,selected,facial))
-    if not planned and not planned_bones: raise ValueError('播放组没有形态键或骨骼/挂点轨道可供离线预览')
+    planned_materials={}
+    for material,_member,track in material_group_tracks(clip.identity,material_group_members(clip.identity)):
+        channels=planned_materials.setdefault(material,{})
+        for curve in track['curves'].values():
+            key=(curve.data_path,curve.array_index)
+            if channels.setdefault(key,curve)!=curve:
+                raise ValueError(material.name+' 在此组有多个动画写入同一材质参数')
+    if not (planned or planned_bones or planned_materials):
+        raise ValueError('播放组没有可供离线预览的轨道')
     preview=bpy.data.actions.new('EFF 动画组预览');scene=context.scene
     saved=dict(scene=scene,start=scene.frame_start,end=scene.frame_end,frame=scene.frame_current,subframe=scene.frame_subframe,preview=preview,members=[])
     cls._saved=saved
@@ -895,6 +857,22 @@ def start_preview(context,clip):
                 from .eiem_vmd_import import _write_pose
                 _write_pose(bag.fcurves,obj,[1+duration_frames*i/(count-1) for i in range(count)],facial)
             anim.action=preview;anim.action_slot=slot
+        for material,channels in planned_materials.items():
+            properties=[]
+            for path in dict.fromkeys(path for path,_ in channels):
+                owner_path,_,property_name=path.rpartition('.')
+                owner=material.path_resolve(owner_path)
+                value=getattr(owner,property_name)
+                properties.append((owner_path,property_name,value if isinstance(value,(int,float)) else tuple(value)))
+            had_animation=bool(material.animation_data)
+            anim=material.animation_data_create()
+            saved['members'].append(dict(target=material,action=anim.action,slot=anim.action_slot,
+                                         had_animation=had_animation,properties=properties))
+            slot=preview.slots.new(id_type='MATERIAL',name=material.name)
+            bag=strip.channelbag(slot,ensure=True)
+            for source_curve in channels.values():
+                copy_preview_curve(bag.fcurves,source_curve,clip.start,clip.speed,source_frames)
+            anim.action=preview;anim.action_slot=slot
         scene.frame_start=1;scene.frame_end=math.ceil(1+duration_frames);scene.frame_set(1)
         if context.screen and not context.screen.is_animation_playing: bpy.ops.screen.animation_play()
     except Exception:
@@ -902,31 +880,24 @@ def start_preview(context,clip):
 
 class EFF_OT_animation_preview(bpy.types.Operator):
     bl_options={'INTERNAL'}
-    bl_idname='eiem.animation_preview';bl_label='预览动画组'
+    bl_idname='eiem.animation_preview';bl_label='预览动画'
     stop: BoolProperty(default=False)
+    identity: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     _saved=None
     def execute(self,context):
         try:
             if self.stop:
                 stop_preview(context)
                 return {'FINISHED'}
-            clip=active_clip(context)
+            clip=(next((item for item in all_groups() if item.identity==self.identity),None)
+                  if self.identity else active_clip(context))
             if not clip: raise ValueError('请先选择播放组')
             start_preview(context,clip)
             return {'FINISHED'}
         except (ValueError,IndexError,AttributeError,StopIteration) as error:self.report({'ERROR'},str(error));return {'CANCELLED'}
 
 
-class EFF_PT_shape_animation(bpy.types.Panel):
-    bl_label='EFF 动画';bl_idname='EFF_PT_shape_animation';bl_space_type='VIEW_3D';bl_region_type='UI';bl_category='EFF'
-    @classmethod
-    def poll(cls,context):return context.scene is not None
-    def draw(self,context):
-        _addon.draw_bone_retargets(self.layout,context)
-        animation_ui.draw(self.layout,context,sys.modules[__name__])
-
-
-_classes=(EFF_PG_animation_channel,EFF_PG_shape_animation,EFF_PG_bone_animation,EFF_OT_shape_animation,EFF_OT_animation_key,EFF_OT_animation_group_select,EFF_OT_animation_members,EFF_OT_animation_preview,EFF_PT_shape_animation)
+_classes=(EFF_PG_animation_channel,EFF_PG_shape_animation,EFF_PG_bone_animation,EFF_OT_animation_preview)
 def register(addon):
     global _addon
     _addon=addon
@@ -937,9 +908,12 @@ def register(addon):
     bpy.types.Object.eiem_bone_animations=CollectionProperty(type=EFF_PG_bone_animation)
     bpy.types.Object.eiem_bone_animation_index=IntProperty(default=0,min=0)
     bpy.types.Scene.eiem_animation_group=StringProperty(name='当前 EFF 动作')
+    for handlers in (bpy.app.handlers.save_pre,bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre):
+        handlers.append(stop_preview_before_scene_change)
 def unregister():
-    if EFF_OT_animation_preview._saved:
-        bpy.ops.eiem.animation_preview(stop=True)
+    stop_preview(bpy.context)
+    for handlers in (bpy.app.handlers.save_pre,bpy.app.handlers.load_pre,bpy.app.handlers.undo_pre):
+        handlers.remove(stop_preview_before_scene_change)
     del bpy.types.Object.eiem_bone_animation_index;del bpy.types.Object.eiem_bone_animations
     del bpy.types.Mesh.eiem_shape_animation_index;del bpy.types.Mesh.eiem_shape_animations
     del bpy.types.Scene.eiem_animation_group

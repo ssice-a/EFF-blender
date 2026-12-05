@@ -1,7 +1,7 @@
 bl_info = {
     "name": "EFF Resource Package",
     "author": "EFF",
-    "version": (0, 50, 41),
+    "version": (0, 50, 42),
     "blender": (5, 2, 0),
     "location": "File > Import/Export > EFF package",
     "category": "Import-Export",
@@ -237,6 +237,7 @@ if __package__:
     from . import eiem_physics_authoring as physics_authoring
     from . import eiem_material_editor as material_editor
     from . import eiem_effect_editor as effect_editor
+    from . import eiem_shortcut_ui as shortcut_ui
     from . import eiem_blender_controls as controls
     from . import eiem_shape_animation as shape_animation
     from . import eiem_animation_mod
@@ -270,6 +271,7 @@ else:
     material_editor = importlib.util.module_from_spec(_material_spec)
     _material_spec.loader.exec_module(material_editor)
     import eiem_effect_editor as effect_editor
+    import eiem_shortcut_ui as shortcut_ui
     _controls_spec = importlib.util.spec_from_file_location(
         "eiem_blender_controls", Path(__file__).with_name("eiem_blender_controls.py"))
     controls = importlib.util.module_from_spec(_controls_spec)
@@ -1191,6 +1193,15 @@ def remove_collection_tree(collection):
 
 def clear_eiem_imports(collection):
     """Clear imported package trees while retaining the stable EFF root."""
+    import_ids = {child.get('eiem_import_id') for child in collection.children
+                  if child.get('eiem_collection_role') == 'PACKAGE'}
+    for group in controls.switch_groups(bpy.context.scene):
+        if group.get('eiem_import_id') in import_ids:
+            controls.delete_switch_group(group)
+    commands = bpy.context.scene.eiem_shortcut_commands
+    for index in reversed(range(len(commands))):
+        if commands[index].scope in import_ids:
+            commands.remove(index)
     clear_collection_objects(collection)
     for child in list(collection.children):
         remove_collection_tree(child)
@@ -1635,7 +1646,11 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
                     physics_path = package_root / "author.physics"
                     physics_path.write_bytes(snapshot["document"])
                     before = set(bpy.data.objects)
-                    physics_authoring.import_physics(physics_path, rig)
+                    physics_authoring.import_physics(physics_path, rig, {
+                        part: meshes[values["mesh"]]
+                        for part, values in resources.items()
+                        if part.lower().startswith("part") and values.get("mesh") in meshes
+                    })
                     for obj in set(bpy.data.objects) - before:
                         if getattr(obj, "eiem_physics", None) and obj.eiem_physics.rig == rig:
                             obj["eiem_physics_source_file"] = str(file)
@@ -1643,9 +1658,9 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
                 physics_authoring.import_physics(file, rig)
             else:
                 physics_authoring.native.import_source(file, rig)
+    effect_variables = {}
     if effect_attachments or armatures_by_hierarchy:
         effect_editor = sys.modules[__package__ + ".eiem_effect_editor"] if __package__ else sys.modules["eiem_effect_editor"]
-        cache_root = bpy.utils.user_resource("DATAFILES", path="eiem/effect-sources", create=True)
         existing_effect_ids = {
             str(obj.get("eff_effect_id")) for obj in bpy.data.objects
             if obj.get("eff_effect_document") and obj.get("eff_effect_id")
@@ -1656,7 +1671,8 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
         for section, values, author_id in effect_attachments:
             author_values = resources[author_id]
             workspace, attachment, _source = format_io.materialize_format3_effect_author_resource(
-                safe_path(root, author_values["path"]), author_id, author_values["path"], cache_root)
+                safe_path(root, author_values["path"]), author_id, author_values["path"],
+                effect_editor.project_source.cache_root())
             from . import eiem_effect_author_resources
             from .eiem_effect_scene_material import migrate_origins
             migrate_origins(effect_editor.document.Editor(workspace))
@@ -1682,10 +1698,12 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
                     if clip['id'] in restored_ids:
                         continue
                     live=control_state['animations'].get(clip['id'])
-                    if live:
-                        for field in ('label','duration','speed','speedVariable','loop','autoplay','key'):clip[field]=live[field]
+                    if live and any(output['hierarchy'] == hierarchy
+                                    for output in live.get('nativeOutputs', ())):
+                        for field in ('label','duration','speed','speedVariable','loop','autoplay','key'):
+                            clip[field]=live[field]
                         clip['sample_rate']=live['sampleRate']
-                    graph['animations'].append(clip)
+                        graph['animations'].append(clip)
                 attachment['authorHierarchy']=graph;attachment['mountNode']=values['node']
             # Keep the source attachment identity when it is not already in
             # this Blender scene. It makes an export/import cycle content
@@ -1694,11 +1712,16 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
             effect_id = requested_id if requested_id and requested_id not in existing_effect_ids else None
             effect_root = effect_editor.import_workspace(
                 bpy.context, workspace, preserve_source=True, effect_id=effect_id)
-            existing_effect_ids.add(str(effect_root.get("eff_effect_id")))
+            scene_id = str(effect_root.get("eff_effect_id"))
+            existing_effect_ids.add(scene_id)
+            effect_root['eiem_import_id'] = import_id
+            if control_state and values.get('mode') == 'attach_mesh' and values.get('variable'):
+                effect_variables[values['variable']] = scene_id
             effect_root["eff_effect_attachment"] = json.dumps(
                 attachment, ensure_ascii=False, separators=(",", ":"))
             effect_root.name = attachment.get("label") or section
             effect_root.eff_effect.enabled = True
+            effect_root.eff_effect.start_visible = bool(attachment.get('autoplay', True))
             effect_root.eff_effect.all_lods = attachment.get('lodCoverage', 'all') == 'all'
             effect_root.eff_effect.build_path = ""
             effect_root.eff_effect.usage = (
@@ -1733,7 +1756,6 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
                             rig["eiem_author_package"] = str(Path(root).resolve())
                             rig["eiem_import_id"] = import_id
                             armatures_by_hierarchy[hierarchy] = rig
-                            rigs.append(rig)
                     mesh_section = next((name for name, obj in meshes.items() if obj is owner), None)
                     mesh_payload = mesh_payloads.get(mesh_section, {})
                     palette = resolve_mesh_bone_palette(
@@ -1758,7 +1780,11 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
                 [clip['id'] for clip in attachment.get('authorHierarchy',{}).get('animations',())])
             eiem_effect_mounts.restore(effect_root,attachment,mount_cache,skeleton_collection,effect_editor.BASIS,group_ids)
             effect_root.eff_effect.toggle_keys.clear()
-            for key in attachment.get("keys", []):
+            keys = attachment.get('keys', [])
+            if control_state and values.get('variable'):
+                keys = [key for binding in control_state['bindings']
+                        if (key := controls_import.effect_toggle_key(binding, values['variable']))]
+            for key in dict.fromkeys(keys):
                 effect_root.eff_effect.toggle_keys.add().key = str(key)
             position = Vector(attachment.get("position", (0, 0, 0)))
             rotation_values = attachment.get("rotation", (0, 0, 0, 1))
@@ -1777,6 +1803,16 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
         for armature in armatures_by_hierarchy.values():
             armature.data["eiem_source_bindings_json"] = json.dumps(
                 shared_skin_bindings(armature), separators=(",", ":"))
+    if control_state:
+        saved = json.loads(package_collection['eiem_controls_ini_json'])
+        identities = json.loads(package_collection.get('eiem_animation_groups_json', '{}'))
+        material_ids = controls_import.material_switch_candidates(
+            resources, targets_by_part, meshes, mesh_payloads, saved)
+        saved['program_source'] = shortcut_ui.restore_actions(
+            bpy.context.scene, saved['program_source'], identities, effect_variables,
+            import_id, saved, meshes, material_ids)
+        controls_import.restore_material_switches(material_ids, meshes, saved)
+        package_collection['eiem_controls_ini_json'] = json.dumps(saved, separators=(',', ':'))
     return len(meshes)
 
 
@@ -2975,19 +3011,16 @@ def write_texture(path, image):
     source = ""
     if image.source == "FILE" and image.filepath:
         source = bpy.path.abspath(image.filepath, library=image.library)
-    if not image.is_dirty and source and Path(source).is_file():
+    if not image.is_dirty and not image.packed_file and source and Path(source).is_file():
         if Path(source).resolve() != path.resolve():
             shutil.copy2(source, path)
         return
 
-    old_path = image.filepath_raw
     old_format = image.file_format
     try:
-        image.filepath_raw = str(path)
-        image.file_format = "PNG"
-        image.save()
+        image.file_format = 'PNG'
+        image.save(filepath=str(path), save_copy=True)
     finally:
-        image.filepath_raw = old_path
         image.file_format = old_format
 
 
@@ -3029,7 +3062,7 @@ def texture_images_equal(first, second):
         return False
     if first is second:
         return not first.is_dirty
-    if first.is_dirty or second.is_dirty:
+    if first.is_dirty or second.is_dirty or first.packed_file or second.packed_file:
         return False
     first_path = image_absolute_path(first)
     second_path = image_absolute_path(second)
@@ -3067,7 +3100,9 @@ def canonical_texture_section(image, images_by_section):
             texture_images_equal(owner, image)):
         return preferred
     current = str(image.get("eiem_section", "")).strip()
-    return current or unique_texture_section(identity, images_by_section)
+    if current and images_by_section.get(current) in (None, image):
+        return current
+    return unique_texture_section(identity, images_by_section)
 
 
 def texture_output_filename(image):
@@ -3086,6 +3121,49 @@ def native_texture_family(section):
     if not text.startswith("texturet_"):
         return ""
     return re.sub(r"_+\d+$", "", text)
+
+
+def preview_material_images(material):
+    """Read unambiguous image inputs of the active Principled preview."""
+    tree = material.node_tree if material.use_nodes else None
+    if tree is None:
+        return {}
+    output = tree.get_output_node('ALL')
+    if output is None:
+        return {}
+    incoming = defaultdict(list)
+    for link in tree.links:
+        if link.is_valid and not link.is_muted:
+            incoming[link.to_socket].append(link.from_node)
+    surface = incoming[output.inputs['Surface']]
+    if len(surface) != 1 or surface[0].type != 'BSDF_PRINCIPLED':
+        return {}
+    shader = surface[0]
+    supported = {'REROUTE', 'MATH', 'SEPARATE_COLOR', 'COMBINE_COLOR', 'NORMAL_MAP'}
+    result = {}
+    for field, socket in (('_BaseMap', 'Base Color'), ('_BumpMap', 'Normal'),
+                          ('_MetallicGlossMap', 'Metallic'), ('_EmissionMap', 'Emission Color')):
+        pending = list(incoming[shader.inputs[socket]])
+        visited, images, types = set(), set(), set()
+        while pending:
+            node = pending.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            types.add(node.type)
+            if node.type == 'TEX_IMAGE' and node.image:
+                images.add(node.image)
+            elif node.type in supported:
+                pending.extend(parent for inp in node.inputs for parent in incoming[inp])
+        if len(images) != 1 or types - supported - {'TEX_IMAGE'}:
+            continue
+        # Only a channel-packed image maps to Endfield's metallic/gloss slot.
+        if field == '_MetallicGlossMap' and 'SEPARATE_COLOR' not in types:
+            continue
+        if field == '_BumpMap' and 'NORMAL_MAP' not in types:
+            continue
+        result['texture.' + field] = images.pop()
+    return result
 
 
 def resolve_material_texture(material, property_name, value, images_by_section,
@@ -3289,6 +3367,7 @@ def material_override_payload(material, images_by_section, force=False):
     }
     overrides = []
     referenced_images = set()
+    preview_images = preview_material_images(material)
     for key, raw_value in material.items():
         if not key.startswith("eiem_") or key in reserved or key.startswith('eiem_editor_'):
             continue
@@ -3299,9 +3378,6 @@ def material_override_payload(material, images_by_section, force=False):
         if property_name.startswith("texture."):
             if not value.strip():
                 continue  # An empty authored slot inherits the source value.
-            if (value == str(baseline.get(property_name, "")) and
-                    native_export._is_logical_resource_path(value.replace("\\", "/"))):
-                continue  # unchanged game logical texture: inherited from the cloned source
             original = str(baseline.get(property_name, "") if has_baseline else
                            texture_bindings.get(property_name, ""))
             # Capture the baseline owner before canonicalization adds an alias
@@ -3309,30 +3385,27 @@ def material_override_payload(material, images_by_section, force=False):
             # A missing owner means the local file is an authored override,
             # even when its preferred section spelling equals the old string.
             original_image = images_by_section.get(original)
-            value = resolve_material_texture(
-                material, property_name, value, images_by_section,
-                texture_bindings)
-            current_image = images_by_section.get(value)
-            import_alias = (
-                source_snapshot and original.lower().startswith(value.lower()) and
-                original[len(value):].isdigit()
-            )
-            original_family = native_texture_family(original)
-            if (source_snapshot and original_family and
-                    original_family == native_texture_family(value)):
-                import_alias = True
-            changed = bool(current_image is not None and current_image.is_dirty)
-            if not changed:
-                if not source_snapshot:
-                    # Short/legacy material files are authored deltas even if
-                    # they predate overrides=true. Their explicit textures
-                    # must survive another export.
-                    changed = True
-                elif original_image is not None:
-                    changed = value != original and not texture_images_equal(
-                        current_image, original_image)
-                else:
-                    changed = value != original and not import_alias
+            current_image = original_image
+            changed = False
+            if value != original or not native_export._is_logical_resource_path(value.replace('\\', '/')):
+                value = resolve_material_texture(material, property_name, value,
+                                                 images_by_section, texture_bindings)
+                current_image = images_by_section[value]
+                original_family = native_texture_family(original)
+                import_alias = (original_family and original_family == native_texture_family(value)) or (
+                    original.casefold().startswith(value.casefold()) and original[len(value):].isdigit())
+                changed = (current_image.is_dirty or not source_snapshot or
+                           (value != original and (not texture_images_equal(current_image, original_image)
+                            if original_image is not None else not import_alias)))
+            preview = preview_images.get(property_name)
+            if (not changed and preview is not None and preview != current_image
+                    and not texture_images_equal(preview, current_image)
+                    and not (original and not preview.is_dirty and any(
+                        str(preview.get(k, '')).replace('\\', '/').casefold() == original.casefold()
+                        for k in ('eiem_source', 'eiem_target_path')))):
+                value = canonical_texture_section(preview, images_by_section)
+                images_by_section[value] = preview
+                changed = True
             if changed:
                 referenced_images.add(value)
         else:
@@ -3394,6 +3467,19 @@ def export_package(root, mesh_objects=None, armatures=None, physics_objects=None
             armatures = selected_armatures
         if physics_objects is None:
             physics_objects = selected_physics
+    effect_roots = list(effect_roots or ())
+    active_groups = []
+    if include_switches:
+        scene = bpy.context.scene
+        roots = set(effect_editor.export_roots(effect_roots))
+        scope_meshes = list(mesh_objects or ())
+        scope_rigs = list(armatures or ())
+        if animation_mod:
+            scope_rigs.append(animation_mod.target.find_armature())
+            scope_meshes.extend(animation_mod.source_meshes)
+        active_groups = shortcut_ui.select_groups(scene, scope_meshes, scope_rigs, roots)
+        effect_roots.extend(root for root in shortcut_ui.referenced_effects(scene, active_groups)
+                            if root not in roots)
     if not mesh_objects and animation_mod is None:
         if physics_objects:
             raise ValueError('Format 3 Physics 导出需要至少一个 EFF Mesh。')
@@ -3401,7 +3487,7 @@ def export_package(root, mesh_objects=None, armatures=None, physics_objects=None
             raise ValueError('请选择要导出的 EFF Mesh 或特效。')
         if bpy.context.mode != 'OBJECT':
             raise ValueError('请回到物体模式后导出')
-        return effect_editor.ExportBatch(effect_roots, root).run()
+        return effect_editor.ExportBatch(effect_roots, root, include_switches, active_groups).run()
     if not source_baseline:
         source_baseline = getattr(bpy.context.scene, 'eiem_source_baseline', '')
     if bpy.context.mode != 'OBJECT':
@@ -3423,7 +3509,7 @@ def export_package(root, mesh_objects=None, armatures=None, physics_objects=None
             armatures=list(armatures or []), physics_objects=list(physics_objects or []),
             lod_levels=lod_levels,
             include_switches=include_switches, source_baseline=source_baseline,
-            effect_roots=effect_roots, animation_mod=animation_mod)
+            effect_roots=effect_roots, animation_mod=animation_mod, active_groups=active_groups)
         costs=result.get('exportCostsMs',{})
         detail=result.get('exportDetailMs',{})
         print('[EFF] Format 3 冷导出：总计 %.2fs / Blender 作者阶段 %.2fs / Format 3 生成与校验 %.2fs / 发布 %.2fs；网格缓存 %d 命中 / %d 重建'%(
@@ -3556,8 +3642,8 @@ class EFF_PG_material_switch_option(bpy.types.PropertyGroup):
 
 class EFF_PG_material_switch(bpy.types.PropertyGroup):
     identity: StringProperty(options={"HIDDEN"})
-    label: StringProperty(name="切换组名")
-    key: StringProperty(name="游戏快捷键", default="F7")
+    label: StringProperty(name="材质方案")
+    key: StringProperty(options={"HIDDEN"})
     slot_index: IntProperty(name="材质槽", default=0, min=0)
     default_option: IntProperty(name="默认项", default=0, min=0)
     options: CollectionProperty(type=EFF_PG_material_switch_option)
@@ -3670,25 +3756,6 @@ class EFF_OT_shape_key_record(bpy.types.Operator):
         self._status(context)
 
 
-def draw_shape_hotkey_rows(layout, control, index):
-    """Draw the same directional key editor in Properties and the N-panel."""
-    for direction, attribute, label, icon in (
-            ("INCREASE", "hotkey_increase", "增大到最大值", "TRIA_UP"),
-            ("DECREASE", "hotkey_decrease", "减小到最小值", "TRIA_DOWN")):
-        row = layout.row(align=True)
-        key_value = getattr(control, attribute) or "未设置"
-        row.label(text="%s：%s" % (label, key_value), icon=icon)
-        op = row.operator("eiem.shape_key_record", text='录制', icon="REC")
-        op.control_index, op.direction = index, direction
-        if getattr(control, attribute):
-            op = row.operator("eiem.shape_key_record", text='清除', icon="X")
-            op.control_index, op.direction, op.clear = index, direction, True
-    if control.hotkey_increase or control.hotkey_decrease:
-        draw_eiem_rna_property(layout, control, "hotkey_speed",
-                               "变化速度/秒", factor=0.32)
-        layout.label(text="增大键只到最大值；减小键只到最小值")
-
-
 class EFF_PT_shape_controls(bpy.types.Panel):
     bl_label = "EFF 形态键控制"
     bl_idname = "DATA_PT_eiem_shape_controls"
@@ -3728,10 +3795,7 @@ class EFF_PT_shape_controls(bpy.types.Panel):
                 if control.automatic and prop != "label":
                     continue
                 draw_eiem_rna_property(body, control, prop, label)
-            body.separator()
-            body.label(text="独立按键控制", icon="EVENT_F")
-            draw_shape_hotkey_rows(body, control, index)
-        layout.label(text="新增形态键会自动导出为滑块；快捷键按需设置")
+        layout.label(text="新增形态键会自动导出为滑块")
 
 
 def remove_empty_vertex_groups(obj):
@@ -3903,85 +3967,48 @@ class EFF_PT_image_properties(bpy.types.Panel):
 
 class EFF_OT_switch_create(bpy.types.Operator):
     bl_idname = "eiem.switch_create"
-    bl_label = '从所选创建切换组'
-    bl_description = "先按下游戏快捷键，再确认组名并创建切换组；Esc 取消"
+    bl_label = "新建切换组"
+    bl_description = "用同一个快捷键控制网格、特效、动画和材质"
     bl_options = {"REGISTER", "UNDO"}
-    group_name: StringProperty(name='组名', default='部件切换')
-    key: StringProperty(name="游戏快捷键", default="F6", options={"HIDDEN"})
+    group_name: StringProperty(name="组名", default="切换组")
+    key: StringProperty(name="游戏快捷键", default="F6")
+    include_meshes: BoolProperty(name="加入所选网格", default=True)
     object_names: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
+
+    @staticmethod
+    def selected_meshes(context):
+        return [obj for obj in getattr(context, 'selected_objects', ())
+                if obj.type == 'MESH' and effect_editor.root_of(obj) is None]
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT" and bool(context.selected_objects)
+        return context.mode == "OBJECT"
 
     def invoke(self, context, event):
         used = {g.get("eiem_key", "").upper() for g in switch_groups(context.scene)}
-        self.key = next(("F%d" % i for i in range(6, 25) if i != 10 and "F%d" % i not in used), "")
+        if not self.properties.is_property_set("key"):
+            self.key = next((f"F{i}" for i in range(6, 25)
+                             if i not in (10, 11) and f"F{i}" not in used), "")
         self.object_names = json.dumps(
-            [obj.name for obj in context.selected_objects], ensure_ascii=False)
-        self._status(context, "创建切换组：请按游戏快捷键；Esc 取消")
-        context.window_manager.modal_handler_add(self)
-        self.report({'INFO'}, "请按下要用于新切换组的游戏快捷键；Esc 取消")
-        return {'RUNNING_MODAL'}
-
-    def _status(self, context, text=None):
-        workspace = getattr(context, "workspace", None)
-        if workspace and hasattr(workspace, "status_text_set"):
-            workspace.status_text_set(text=text)
-
-    def modal(self, context, event):
-        result, key = classify_switch_key_event(event)
-        if result == "WAIT":
-            return {'RUNNING_MODAL'}
-        if result == "CANCEL":
-            self._status(context)
-            return {'CANCELLED'}
-        if result == "INVALID":
-            self._status(context, "此键不能用于游戏切换；请按其他键，Esc 取消")
-            self.report({'WARNING'}, "此键不能用于游戏切换")
-            return {'RUNNING_MODAL'}
-        self.key = key
-        self._status(context)
-        bpy.ops.eiem.switch_create_confirm(
-            'INVOKE_DEFAULT', group_name=self.group_name, key=self.key,
-            object_names=self.object_names)
-        return {'CANCELLED'}
-
-    def draw(self, context):
-        self.layout.prop(self, "group_name")
-        self.layout.prop(self, "key", text="游戏快捷键")
-        self.layout.label(text="按键已录制，可在创建前修改", icon="EVENT_F")
-
-    def execute(self, context):
-        objects = [bpy.data.objects.get(name) for name in json.loads(self.object_names)]
-        objects = [obj for obj in objects if obj is not None]
-        try:
-            create_switch_group(self.group_name, self.key, objects, context.scene)
-            return {'FINISHED'}
-        except ValueError as error:
-            self.report({'ERROR'}, str(error))
-            return {'CANCELLED'}
-
-
-class EFF_OT_switch_create_confirm(bpy.types.Operator):
-    bl_idname = "eiem.switch_create_confirm"
-    bl_label = "创建切换组"
-    bl_options = {"REGISTER", "UNDO"}
-    group_name: StringProperty(name="组名", default="部件切换")
-    key: StringProperty(name="游戏快捷键", default="F6")
-    object_names: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
-
-    def invoke(self, context, event):
+            [obj.name for obj in self.selected_meshes(context)], ensure_ascii=False)
         return context.window_manager.invoke_props_dialog(self)
 
     def draw(self, context):
         self.layout.prop(self, "group_name")
         self.layout.prop(self, "key", text="游戏快捷键")
+        if self.object_names != '[]':
+            self.layout.prop(self, 'include_meshes')
 
     def execute(self, context):
-        objects = [bpy.data.objects.get(name) for name in json.loads(self.object_names)]
-        objects = [obj for obj in objects if obj is not None]
         try:
+            if not self.include_meshes:
+                objects = []
+            elif self.object_names:
+                objects = [context.scene.objects.get(name) for name in json.loads(self.object_names)]
+                if None in objects:
+                    raise ValueError("部分所选网格已移出场景，请重新选择")
+            else:
+                objects = self.selected_meshes(context)
             create_switch_group(self.group_name, self.key, objects, context.scene)
             return {'FINISHED'}
         except ValueError as error:
@@ -3992,8 +4019,10 @@ class EFF_OT_switch_create_confirm(bpy.types.Operator):
 class EFF_OT_switch_key_record(bpy.types.Operator):
     bl_idname = "eiem.switch_key_record"
     bl_label = '录制切换按键'
-    bl_description = "点击后按下键盘按键或组合键；Esc 取消"
+    bl_description = "录制键盘或鼠标输入；也可以输入手柄等设备的 INI 键名"
     bl_options = {"REGISTER", "UNDO"}
+    manual: BoolProperty(default=False, options={"HIDDEN"})
+    key: StringProperty(name="输入名称", description="例如 Ctrl+MOUSE4、WHEELUP、PAD_LB、JOY_BUTTON1")
 
     @classmethod
     def poll(cls, context):
@@ -4007,22 +4036,38 @@ class EFF_OT_switch_key_record(bpy.types.Operator):
 
     def invoke(self, context, event):
         self._target = context.scene.eiem_switch_active
+        if self.manual:
+            self.key = self._target.get("eiem_key", "")
+            return context.window_manager.invoke_props_dialog(self)
         self._status(context, "录制切换按键：请按一个键或组合键；Esc 取消")
         context.window_manager.modal_handler_add(self)
         self.report({'INFO'}, "请按下要用于 %s 的游戏快捷键；Esc 取消" % self._target.name)
         return {'RUNNING_MODAL'}
 
+    def draw(self, context):
+        self.layout.prop(self, "key")
+
+    def execute(self, context):
+        try:
+            group = context.scene.eiem_switch_active
+            if not group or not group.get("eiem_switch_group"):
+                raise ValueError("切换组已删除")
+            set_switch_group_key(group, self.key, context.scene)
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
     def modal(self, context, event):
-        if event.value != "PRESS":
-            return {'RUNNING_MODAL'}
-        if event.type == "ESC" and not (event.ctrl or event.shift or event.alt):
+        kind, key = classify_switch_key_event(event)
+        if kind == "CANCEL":
             self._status(context)
             return {'CANCELLED'}
-        if event.type in {"LEFT_CTRL", "RIGHT_CTRL", "LEFT_SHIFT", "RIGHT_SHIFT",
-                          "LEFT_ALT", "RIGHT_ALT", "OSKEY"}:
+        if kind == "WAIT":
             return {'RUNNING_MODAL'}
         try:
-            key = switch_key_from_event(event)
+            if kind != "KEY":
+                raise ValueError("该输入不能录制，请使用键名手动设置")
             if not self._target or not self._target.get("eiem_switch_group"):
                 raise ValueError('切换组已删除')
             set_switch_group_key(self._target, key, context.scene)
@@ -4056,11 +4101,12 @@ class EFF_UL_switch_states(bpy.types.UIList):
             emboss=False)
         default.action, default.state_name = "DEFAULT", item.name
         row.prop(item, "name", text="", emboss=False)
-        row.label(text="%d/%d" % (
-            len(switch_meshes(item)), len(switch_members(data))))
-        preview = row.operator("eiem.switch_state", text="", icon="HIDE_OFF",
-                               emboss=False)
-        preview.action, preview.state_name = "PREVIEW", item.name
+        members = switch_members(data)
+        if members:
+            row.label(text="%d/%d" % (len(switch_meshes(item)), len(members)))
+            preview = row.operator("eiem.switch_state", text="", icon="HIDE_OFF",
+                                   emboss=False)
+            preview.action, preview.state_name = "PREVIEW", item.name
 
 
 class EFF_OT_switch_state_drag(bpy.types.Operator):
@@ -4247,8 +4293,9 @@ class EFF_OT_switch_state(bpy.types.Operator):
                                        len(states) - 1))
                     state = states[index]
             if self.action == "ADD":
-                state = add_switch_state(group, '款式 %d' % (len(switch_states(group)) + 1))
-                capture_switch_state(group, state, context)
+                state = add_switch_state(group, '状态 %d' % (len(switch_states(group)) + 1))
+                if switch_members(group):
+                    capture_switch_state(group, state, context)
                 group.eiem_switch_state_index = len(switch_states(group)) - 1
             elif self.action == "SELECT_MEMBERS":
                 bpy.ops.object.select_all(action="DESELECT")
@@ -4265,12 +4312,16 @@ class EFF_OT_switch_state(bpy.types.Operator):
                 preview_switch(group, state, context)
             elif self.action in {"REMOVE", "REMOVE_ACTIVE"}:
                 if len(switch_states(group)) <= 2:
-                    raise ValueError('至少保留两个款式')
+                    raise ValueError('至少保留两个状态')
                 if state.children:
                     raise ValueError("请先移出状态的子集合再删除状态")
                 restore_switch_preview(switch_members(group), context)
                 for obj in list(state.objects):
                     state.objects.unlink(obj)
+                commands = context.scene.eiem_shortcut_commands
+                for index in reversed(range(len(commands))):
+                    if commands[index].state == state:
+                        commands.remove(index)
                 was_default = state.get("eiem_default")
                 bpy.data.collections.remove(state)
                 if was_default:
@@ -4296,7 +4347,7 @@ class EFF_OT_switch_restore(bpy.types.Operator):
 
 class EFF_OT_material_switch_group(bpy.types.Operator):
     bl_idname = "eiem.material_switch_group"
-    bl_label = "新增材质切换组"
+    bl_label = "新增材质方案"
     bl_options = {"REGISTER", "UNDO"}
     remove_index: IntProperty(default=-1, options={"HIDDEN"})
 
@@ -4317,7 +4368,7 @@ class EFF_OT_material_switch_group(bpy.types.Operator):
             self.report({"ERROR"}, "请先为当前 Mesh 分配材质")
             return {"CANCELLED"}
         if any(group.slot_index == slot_index for group in groups):
-            self.report({"ERROR"}, "该材质槽已经有切换组")
+            self.report({"ERROR"}, "该材质槽已经有材质方案")
             return {"CANCELLED"}
         material = obj.material_slots[slot_index].material
         if material is None or not material.get("eiem_section"):
@@ -4326,7 +4377,6 @@ class EFF_OT_material_switch_group(bpy.types.Operator):
         group = groups.add()
         group.identity = uuid.uuid4().hex[:16]
         group.label = obj.name + " 材质"
-        group.key = "F7"
         group.slot_index = slot_index
         group.default_option = 0
         option = group.options.add()
@@ -4363,40 +4413,8 @@ class EFF_OT_material_switch_option(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class EFF_OT_material_switch_key_record(bpy.types.Operator):
-    bl_idname = "eiem.material_switch_key_record"
-    bl_label = "录制材质切换按键"
-    bl_options = {"REGISTER", "UNDO"}
-    group_index: IntProperty(options={"HIDDEN"})
-
-    @classmethod
-    def poll(cls, context):
-        obj = getattr(context, "object", None)
-        return bool(obj and obj.type == "MESH" and hasattr(obj, "eiem_material_switches"))
-
-    def invoke(self, context, event):
-        context.window_manager.modal_handler_add(self)
-        return {"RUNNING_MODAL"}
-
-    def modal(self, context, event):
-        result, key = classify_switch_key_event(event)
-        if result == "WAIT":
-            return {"RUNNING_MODAL"}
-        if result == "CANCEL":
-            return {"CANCELLED"}
-        if result == "INVALID":
-            self.report({"WARNING"}, "此键不能用于材质切换")
-            return {"RUNNING_MODAL"}
-        groups = context.object.eiem_material_switches
-        if not 0 <= self.group_index < len(groups):
-            self.report({"ERROR"}, "材质切换组已改变")
-            return {"CANCELLED"}
-        groups[self.group_index].key = key
-        return {"FINISHED"}
-
-
 class EFF_PT_material_switches(bpy.types.Panel):
-    bl_label = "EFF 材质切换"
+    bl_label = "EFF 材质方案"
     bl_idname = "OBJECT_PT_eiem_material_switches"
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
@@ -4414,12 +4432,9 @@ class EFF_PT_material_switches(bpy.types.Panel):
         for index, group in enumerate(obj.eiem_material_switches):
             box = layout.box()
             row = box.row(align=True)
-            row.prop(group, "label", text="组名")
+            row.prop(group, "label", text="名称")
             remove = row.operator("eiem.material_switch_group", text="", icon="TRASH")
             remove.remove_index = index
-            box.prop(group, "key", text="快捷键")
-            key = box.operator("eiem.material_switch_key_record", text="录制快捷键", icon="REC")
-            key.group_index = index
             slot_name = (obj.material_slots[group.slot_index].name
                          if group.slot_index < len(obj.material_slots) else "缺失材质槽")
             box.label(text="目标槽：%s" % slot_name, icon="MATERIAL")
@@ -4450,30 +4465,26 @@ def _export_shortcut(context):
 
 
 class EFF_PT_switches(bpy.types.Panel):
-    bl_label = '网格切换'
+    bl_label = '切换组'
     bl_idname = "VIEW3D_PT_eiem_switches"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "EFF"
+    bl_order = -20
+    bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = False
         layout.use_property_decorate = False
-        layout.operator("eiem.switch_create", icon="ADD")
+        create = layout.row()
+        create.operator_context = 'INVOKE_DEFAULT'
+        create.operator("eiem.switch_create", icon="ADD")
         obj = getattr(context, "object", None)
         if obj is not None and obj.type == "MESH" and not obj.data.get("eiem_section"):
             layout.label(text=obj.name + " 缺少来源绑定", icon="ERROR")
             layout.operator("eiem.mesh_restore_source", icon="FILE_REFRESH")
         draw_eiem_rna_property(layout, context.scene, "eiem_switch_active", "当前组", factor=0.3)
-        groups = switch_groups(context.scene)
-        if groups:
-            if len(groups) > 1:
-                mapping = layout.box()
-                mapping.label(text="游戏按键 → 切换组", icon="EVENT_F")
-                for candidate in groups:
-                    mapping.label(text="%s  →  %s" % (
-                        candidate.get("eiem_key", "未设置"), candidate.name))
         group = context.scene.eiem_switch_active
         if group and group.get("eiem_switch_group"):
             name_row = layout.row(align=True)
@@ -4481,22 +4492,19 @@ class EFF_PT_switches(bpy.types.Panel):
             op = name_row.operator("eiem.switch_state", text="删除当前组", icon="TRASH")
             op.action = "DELETE_GROUP"
             key_row = layout.row(align=True)
-            key_row.label(text="当前按键：" + str(group.get("eiem_key", "未设置")))
-            key_row.operator("eiem.switch_key_record", text='录制按键', icon="REC")
+            key_row.operator("eiem.switch_key_record", text="游戏按键 · " + group.get("eiem_key", ""),
+                             icon="EVENT_K")
+            key_row.operator("eiem.switch_key_record", text="", icon="GREASEPENCIL").manual = True
             members = switch_members(group)
             row = layout.row(align=True)
-            op = row.operator("eiem.switch_state", text='选择组内物体')
-            op.action = "SELECT_MEMBERS"
-            layout.label(text="%d 个受控网格；调整眼睛显隐后记录款式" % len(members),
-                         icon="INFO")
+            if members:
+                row.operator("eiem.switch_state", text='选择组内网格').action = "SELECT_MEMBERS"
             row.operator("eiem.switch_member_add", text="\u52a0\u5165\u6240\u9009 Mesh", icon="ADD")
             row.operator("eiem.switch_member_remove_selected",
                          text="\u79fb\u51fa\u6240\u9009 Mesh", icon="REMOVE")
-            layout.label(text="\u5f53\u524d\u7ec4\u5185 Mesh\uff1a%d \u4e2a\uff1b\u6b3e\u5f0f\u4e2d\u7684\u663e\u9690\u4ecd\u53ef\u5355\u72ec\u8bb0\u5f55" % len(members),
-                         icon="INFO")
-            member_box = layout.box()
-            member_box.label(text="\u5f53\u524d\u7ec4\u5185 Mesh", icon="MESH_DATA")
-            if members:
+            header, member_box = layout.panel("eiem_outfit_members", default_closed=True)
+            header.label(text="组内网格 (%d)" % len(members), icon="MESH_DATA")
+            if member_box:
                 for member in sorted(members,
                                      key=lambda item: item.name.casefold()):
                     member_row = member_box.row(align=True)
@@ -4504,8 +4512,6 @@ class EFF_PT_switches(bpy.types.Panel):
                     remove = member_row.operator(
                         "eiem.switch_member_remove", text="", icon="X")
                     remove.object_name = member.name
-            else:
-                member_box.label(text="\u6682\u65e0 Mesh\uff1b\u5148\u9009\u62e9 Mesh \u5e76\u70b9\u51fb\u2018\u52a0\u5165\u6240\u9009 Mesh\u2019")
             states = switch_states(group)
             if states:
                 active_index = max(
@@ -4520,15 +4526,32 @@ class EFF_PT_switches(bpy.types.Panel):
                     "eiem.switch_state", text="", icon="REMOVE").action = "REMOVE_ACTIVE"
                 layout.label(text="拖动每行左侧手柄可改变游戏内循环顺序")
                 current = states[active_index]
-                row = layout.row(align=True)
-                op = row.operator("eiem.switch_state", text="用当前视图覆盖", icon="REC")
-                op.action, op.state_name = "CAPTURE", current.name
-                op = row.operator("eiem.switch_state", text="预览当前款式", icon="HIDE_OFF")
-                op.action, op.state_name = "PREVIEW", current.name
+                if members:
+                    row = layout.row(align=True)
+                    op = row.operator("eiem.switch_state", text="记录网格显隐", icon="REC")
+                    op.action, op.state_name = "CAPTURE", current.name
+                    op = row.operator("eiem.switch_state", text="预览网格显隐", icon="HIDE_OFF")
+                    op.action, op.state_name = "PREVIEW", current.name
+            header, operations = layout.panel("eiem_switch_operations", default_closed=False)
+            header.label(text="切换操作")
+            if operations:
+                shortcut_ui.draw_operations(operations, context, group)
         layout.operator("eiem.switch_restore_preview", icon="LOOP_BACK")
+
+
+class EFF_PT_export(bpy.types.Panel):
+    bl_label = '导出 Mod'
+    bl_idname = 'VIEW3D_PT_eiem_export'
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'EFF'
+    bl_order = -10
+
+    def draw(self, context):
+        layout = self.layout
         name_row = layout.row(align=True)
         name_row.prop(context.scene, "eiem_export_mod_name", text='Mod 文件夹名')
-        layout.label(text='导出时自动创建或刷新该文件夹')
+        layout.prop(context.scene, 'eiem_export_script_version')
         layout.operator("eiem.export_package", text='导出所选 Mod', icon="EXPORT")
         keymap, shortcut = _export_shortcut(context)
         if shortcut is not None:
@@ -4729,6 +4752,8 @@ class EFF_OT_bone_retarget(bpy.types.Operator):
 
 
 def retarget_armature(context):
+    if not getattr(context, 'active_object', None):
+        return None
     try:
         rig = animation_io.target_armature(context).data
     except ValueError:
@@ -4828,7 +4853,6 @@ class EFF_OT_export(ExportHelper, bpy.types.Operator):
     scope_message: StringProperty(options={"HIDDEN"})
     package_directory: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     animation_selection: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
-    animation_rate: IntProperty(name='游戏导出采样率', default=15, min=1, max=240)
     visibility_key: StringProperty(name='追加模型显隐键（可选）', default='',
         description='追加模型随动画播放显示。可选按键用于在播放时额外控制显隐')
     include_switches: BoolProperty(
@@ -4901,8 +4925,8 @@ class EFF_OT_export(ExportHelper, bpy.types.Operator):
         name_row.prop(context.scene, "eiem_export_mod_name", text='Mod 文件夹名')
         self.layout.label(text='导出到所选目录' if existing else '名称留空时自动生成')
         self.layout.prop(context.scene, "eiem_source_baseline", text='原生来源目录')
+        self.layout.prop(context.scene, 'eiem_export_script_version')
         if self.animation_selection:
-            self.layout.prop(self, 'animation_rate')
             self.layout.prop(self, 'visibility_key')
         self.layout.prop(self, "include_switches")
         draw_lod_options(self.layout, self)
@@ -4913,12 +4937,11 @@ class EFF_OT_export(ExportHelper, bpy.types.Operator):
             scope = eiem_animation_mod.selection(context, sys.modules[__name__])
             if scope:
                 target, meshes, source_meshes = scope
-                rigs, effects, physics = [], [], []
+                rigs, physics = [], []
+                effects = effect_editor.export_selections(context.selected_objects)
                 key = self.visibility_key.strip()
-                action = target.find_armature().animation_data
-                label = action.action.name if action and action.action else target.find_armature().name
                 animation_mod = eiem_animation_mod.Export(
-                    target, label, self.animation_rate, validate_switch_key(key) if key else '',
+                    target, validate_switch_key(key) if key else '',
                     additive=bool(meshes), source_meshes=source_meshes)
                 if shape_animation.EFF_OT_animation_preview._saved:
                     raise ValueError('请停止 EFF 动画预览后导出')
@@ -5235,7 +5258,6 @@ class EFF_OT_ignore_update_release(bpy.types.Operator):
 def menu_import(self, context):
     self.layout.operator(EFF_OT_import.bl_idname, text="EFF 来源包 / Format 3 Mod")
     self.layout.operator(EFF_OT_import_animation.bl_idname, text='EFF 动画（选中骨架）')
-    self.layout.operator('eiem.import_vmd', text='VMD 动画（EFF 游戏骨架）')
 
 
 def menu_export(self, context):
@@ -5259,7 +5281,6 @@ classes = (
     EFF_OT_shape_key_record,
     EFF_PT_shape_controls,
     EFF_OT_switch_create,
-    EFF_OT_switch_create_confirm,
     EFF_OT_switch_key_record,
     EFF_UL_switch_states,
     EFF_OT_switch_state_drag,
@@ -5270,9 +5291,9 @@ classes = (
     EFF_OT_switch_restore,
     EFF_OT_material_switch_group,
     EFF_OT_material_switch_option,
-    EFF_OT_material_switch_key_record,
     EFF_PT_material_switches,
     EFF_PT_switches,
+    EFF_PT_export,
     EFF_PT_updates,
     EFF_PT_shared_tools,
     EFF_OT_import,
@@ -5304,6 +5325,7 @@ def register():
     material_animation.register(sys.modules[__name__])
     physics_authoring.register(globals())
     effect_editor.register()
+    shortcut_ui.register(shape_animation)
     material_editor.register()
     bpy.types.Mesh.eiem_shape_controls = CollectionProperty(type=EFF_PG_shape_control)
     bpy.types.Object.eiem_afterimage = BoolProperty(
@@ -5327,6 +5349,10 @@ def register():
     bpy.types.Scene.eiem_export_mod_name = StringProperty(
         name="Mod folder name", default="",
         description="留空自动使用工程或特效名称；进入已有 Mod 目录时自动使用该目录名并更新")
+    bpy.types.Scene.eiem_export_script_version = EnumProperty(name='INI 语法', default='AUTO', items=(
+        ('AUTO', '最新语法', '导出 INI 脚本 v1，游戏端需要 EFF v2.0.25 或更新版本'),
+        ('V1', '固定脚本 v1', '固定使用 INI 脚本 v1，需对应的 EFF DLL 与共享作者工具'),
+        ('LEGACY', '旧版兼容格式', '使用原有 INI 控制语法')))
     bpy.types.Scene.eiem_export_last_directory = StringProperty(
         name='上次 Mod 导出目录',subtype='DIR_PATH',options={'HIDDEN'})
     bpy.types.TOPBAR_MT_file_import.append(menu_import)
@@ -5352,10 +5378,11 @@ def unregister():
     if _eiem_export_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_eiem_export_load_post)
     _eiem_export_load_post(None)
+    shortcut_ui.unregister()
+    shape_animation.unregister()
     material_editor.unregister()
     effect_editor.unregister()
     physics_authoring.unregister()
-    shape_animation.unregister()
     material_animation.unregister()
     bpy.types.TOPBAR_MT_file_import.remove(menu_import)
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
@@ -5365,6 +5392,7 @@ def unregister():
     del bpy.types.Object.eiem_material_scope
     del bpy.types.Armature.eiem_bone_retargets
     del bpy.types.Scene.eiem_export_mod_name
+    del bpy.types.Scene.eiem_export_script_version
     del bpy.types.Scene.eiem_export_last_directory
     del bpy.types.Scene.eiem_source_baseline
     del bpy.types.Collection.eiem_switch_state_index

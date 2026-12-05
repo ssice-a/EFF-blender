@@ -103,6 +103,11 @@ with TemporaryDirectory() as directory:
     assert bpy.ops.eiem.import_vmd('EXEC_DEFAULT', filepath=str(path), sample_rate='30',
                                   use_shape_keys=True) == {'FINISHED'}
     clip = model.active_clip(context)
+    assert not context.scene.eiem_shortcut_commands
+    switch = addon.create_switch_group('VMD Switch', 'F7', [shape_obj])
+    assert bpy.ops.eiem.shortcut_command(kind='ANIMATION', target=clip.identity) == {'FINISHED'}
+    command, = context.scene.eiem_shortcut_commands
+    assert command.group == switch and command.target == clip.identity
     clip = model.bone_member_clip(clip.identity, rig)
     assert clip.game_clock
     shape_clip = model.member_clip(clip.identity, shape_obj)

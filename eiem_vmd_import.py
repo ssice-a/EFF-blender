@@ -297,9 +297,10 @@ def import_motion(context, model, filepath, *, avatar_path='', factor=0.0, in_pl
 class EFF_OT_import_vmd(ImportHelper, bpy.types.Operator):
     bl_idname = 'eiem.import_vmd'
     bl_label = '导入 VMD 到游戏骨架'
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'UNDO', 'INTERNAL'}
     filename_ext = '.vmd'
     filter_glob: StringProperty(default='*.vmd', options={'HIDDEN'})
+    switch_group: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     avatar_path: StringProperty(name='表情预览 Avatar JSON', subtype='FILE_PATH',
                                 description='可选。仅用于 Blender 预览，游戏直接使用角色原生表情控制器')
     distance_scale: bpy.props.FloatProperty(name='VMD 位移比例', default=0, min=0, soft_max=1,
@@ -331,12 +332,16 @@ class EFF_OT_import_vmd(ImportHelper, bpy.types.Operator):
             self.report({'ERROR'}, '请先停止正在播放的 EFF 预览')
             return {'CANCELLED'}
         try:
+            switch_ui = self.model._addon.shortcut_ui
+            group = switch_ui.require_group(context.scene, self.switch_group) if self.switch_group else None
             result = import_motion(
                 context, self.model, self.filepath,
                 avatar_path=bpy.path.abspath(self.avatar_path) if self.avatar_path else '',
                 factor=self.distance_scale, in_place=self.in_place, bake_ik=self.bake_ik,
                 use_shape_keys=self.use_shape_keys, start=self.start_frame, end=self.end_frame,
                 rate=int(self.sample_rate))
+            if group is not None:
+                switch_ui.add_operation(context.scene, group, 'ANIMATION', result['group'])
         except (OSError, ValueError, KeyError, TypeError, OverflowError, RuntimeError) as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}

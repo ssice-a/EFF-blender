@@ -46,6 +46,10 @@ _NATIVE_TEXTURE_COMPRESSION_CODE_HASH = None
 _NATIVE_TEXTURE_EXPORT_CODE_HASH = None
 _NATIVE_TEXTURE_COMPRESSOR_HASHES = {}
 _FORMAT3_WRITER_LIBRARIES = {}
+_CONTROL_SECTION = re.compile(r'^\[([A-Za-z0-9_.-]+)\][ \t]*\r?$', re.M)
+_CONTROL_PREFIXES = ('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition',
+                     'ClothProfile', 'Dissolve', 'CharacterSurface', 'Key')
+LATEST_INI_SCRIPT_VERSION = 1
 
 
 def _is_logical_resource_path(path):
@@ -291,7 +295,7 @@ def native_mesh_fields(modules, source, target, author, snapshot, slot, name, en
         cache[key] = fields
     return fields
 
-def pack_modules():
+def _nativepack_name():
     local = Path(__file__).parent / 'nativepack'
     canonical = Path(__file__).resolve().parents[1] / 'nativepack'
     root = canonical if (canonical / 'author_source.py').is_file() else local
@@ -319,7 +323,17 @@ def pack_modules():
         else:
             module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
         sys.modules[name] = module
+    return name
+
+
+def input_keys():
     from importlib import import_module
+    return import_module(_nativepack_name() + '.input_keys')
+
+
+def pack_modules():
+    from importlib import import_module
+    name = _nativepack_name()
     modules = {n: import_module(name+'.'+n) for n in
                ('author_source', 'mesh', 'delta_apply', 'type_tree', 'author_format3', 'effect_native', 'state_rules')}
     dll = shared_resources.native_tool_file('eff_author_core.dll')
@@ -352,6 +366,94 @@ def control_program_source(preserved):
     """Keep imported declarations internally; author widgets supply edits."""
     source = (preserved or {}).get('program_source') or ''
     return '\n'.join(source.values()) if isinstance(source, dict) else source
+
+
+def export_script_version(scene, previous, imported=0):
+    version = previous.get('Mod', 'script_version', fallback='') if previous else ''
+    if version not in ('', str(LATEST_INI_SCRIPT_VERSION)):
+        raise ValueError('输出目录使用了不支持的 INI 脚本版本：' + version)
+    mode = getattr(scene, 'eiem_export_script_version', 'AUTO')
+    if mode == 'LEGACY':
+        if version or imported:
+            raise ValueError('当前 Mod 使用 INI 脚本 v1。兼容导出请选择未使用 v1 规则的工程和新目录。')
+        return 0
+    return 1 if mode == 'V1' else LATEST_INI_SCRIPT_VERSION
+
+
+def _ini_sections(text):
+    headers = list(_CONTROL_SECTION.finditer(text))
+    return {header[1]: text[header.start():headers[index + 1].start() if index + 1 < len(headers) else len(text)]
+            for index, header in enumerate(headers)}
+
+
+def _merge_control_section(name, base, current, generated):
+    if current == generated or current == base:
+        return generated
+    if generated == base:
+        return current
+    if base is None or current is None or generated is None:
+        raise ValueError(f'INI 与 Blender 的控制声明冲突：[{name}]')
+
+    def fields(raw):
+        starts = list(re.finditer(r'^([^#;\s\[=][^=\n]*?)[ \t]*=', raw, re.M))
+        return {line[1].strip(): raw[line.start():starts[i + 1].start() if i + 1 < len(starts) else len(raw)]
+                for i, line in enumerate(starts)}
+
+    baseline, edited, authored = map(fields, (base, current, generated))
+    prefix = current[:len(current) - sum(map(len, edited.values()))]
+    output = [prefix]
+    for field in dict.fromkeys([*edited, *authored]):
+        old, disk, blend = baseline.get(field), edited.get(field), authored.get(field)
+        if disk == blend or disk == old:
+            chosen = blend
+        elif blend == old:
+            chosen = disk
+        else:
+            raise ValueError(f'INI 与 Blender 同时修改了 [{name}] 的 {field}')
+        if chosen is not None:
+            output.append(chosen)
+    return ''.join(output)
+
+
+def merge_export_controls(staging, destination, scene, script_version, previous, imported_source=''):
+    """Merge external edits in staging; remember generated text only after publishing."""
+    if not script_version and not (previous and previous.get('Mod', 'script_version', fallback='')):
+        return None
+    marker = staging / 'mod.ini'
+    text = marker.read_text(encoding='utf-8-sig')
+    sections = _ini_sections(text)
+    imported = _ini_sections(imported_source)
+    generated = {name: raw.rstrip('\n') + '\n' for name, raw in sections.items()
+                 if name.startswith(_CONTROL_PREFIXES)}
+    history = json.loads(scene.get('eiem_export_control_baseline', '{}')) if scene is not None else {}
+    baseline = history.get(str(destination), {})
+    if previous:
+        legacy = not previous.get('Mod', 'script_version', fallback='')
+        existing = _ini_sections((destination / 'mod.ini').read_text(encoding='utf-8-sig'))
+        for name, raw in existing.items():
+            if not name.startswith(_CONTROL_PREFIXES):
+                continue
+            if (legacy and name not in sections and name not in baseline and name not in imported
+                    and re.fullmatch(r'(?:RuleShortcut|ActionShortcut|EventShortcut|EventSwitch|KeySwitch)[0-9]+', name)):
+                raise ValueError(f'旧版 [{name}] 无法与新的导出范围对应。请先导入原 Mod，或导出到新目录。')
+            if name not in sections and name not in baseline:
+                sections[name] = raw
+                continue
+            merged = _merge_control_section(name, baseline.get(name), raw.rstrip('\n') + '\n',
+                                             sections[name].rstrip('\n') + '\n' if name in sections else None)
+            if merged is None:
+                sections.pop(name, None)
+            else:
+                sections[name] = merged
+        for name in baseline.keys() - existing.keys():
+            merged = _merge_control_section(name, baseline[name], None, generated.get(name))
+            if merged is None:
+                sections.pop(name, None)
+        leading = text[:_CONTROL_SECTION.search(text).start()]
+        marker.write_text(leading + '\n\n'.join(raw.rstrip('\n') for raw in sections.values()) + '\n',
+                          encoding='utf-8', newline='\n')
+    history[str(destination)] = generated
+    return json.dumps(history, ensure_ascii=False, separators=(',', ':'))
 
 
 def control_program_bindings(source):
@@ -448,6 +550,7 @@ def preserved_controls_for_objects(objects):
         return None
     result = dict(defaults={}, persistent=set(), bindings={}, controls={},
                   visibility={}, program_source={}, program_rule_bindings={},
+                  script_version=max(state.get('script_version', 0) for state in states),
                   key_switch_enabled=states[0]['key_switch_enabled'] if states else True)
     for state in states:
         for key, value in state.get('program_source', {}).items():
@@ -1148,16 +1251,16 @@ def collect_material(addon, source, mat, images, textures, temporary, encode,
                             filter=int(image.get('eiem_filter',1)), wrap=int(image.get('eiem_wrap',0)),
                             aniso=int(image.get('eiem_aniso',1)), mipBias=float(image.get('eiem_mip_bias',0)))
             if is_dds:
-                if disk.is_file():
-                    dds_bytes = disk.read_bytes()
-                else:
-                    packed = getattr(image, 'packed_file', None)
-                    if packed is None:
-                        raise ValueError('DDS 文件不存在：' + str(disk))
+                packed = getattr(image, 'packed_file', None)
+                if packed is not None:
                     try:
                         dds_bytes = bytes(packed.data)
                     except (AttributeError, TypeError, ValueError) as error:
                         raise ValueError('无法读取打包的 DDS 文件：' + str(disk)) from error
+                elif disk.is_file():
+                    dds_bytes = disk.read_bytes()
+                else:
+                    raise ValueError('DDS 文件不存在：' + str(disk))
                 parsed = texture_compression.parse_source_dds(dds_bytes)
                 if getattr(image, 'is_dirty', False):
                     png = Path(temporary)/(hashlib.sha256(section.encode()).hexdigest()+'.png')
@@ -1185,7 +1288,7 @@ def collect_material(addon, source, mat, images, textures, temporary, encode,
                 else:
                     dds_hash = hashlib.sha256(dds_bytes).hexdigest().upper()
                     dds_source = disk
-                    if not dds_source.is_file():
+                    if packed is not None:
                         dds_source = Path(temporary) / 'dds-passthrough' / (dds_hash + '.dds')
                         dds_source.parent.mkdir(parents=True, exist_ok=True)
                         dds_source.write_bytes(dds_bytes)
@@ -1208,7 +1311,7 @@ def collect_material(addon, source, mat, images, textures, temporary, encode,
                     color_space, shared_resources.native_tool_file('texconv.exe'),
                     source_pixels_hash)
                 payload = dict(converted, pixels=converted['pixels'],
-                               pixelLabel=token(Path(image.filepath).stem or image.name),
+                               pixelLabel=token(disk.stem or Path(image.name).stem or image.name),
                                sourcePixelsHash=source_pixels_hash, ddsHash=None,
                                ddsSourcePath=None, **settings)
             texture_cache[cache_key] = payload
@@ -1459,7 +1562,7 @@ def _export_temporary_directory(resource_cache, destination, **options):
 def export_native_package(addon, destination, mesh_objects, *, armatures=None,
                           physics_objects=None, lod_levels=None,
                           include_switches=True, source_baseline='', effect_roots=None,
-                          animation_mod=None):
+                          animation_mod=None, active_groups=()):
     started = time.perf_counter()
     cache = {'__frozen_files__': {}}
     try:
@@ -1476,7 +1579,7 @@ def export_native_package(addon, destination, mesh_objects, *, armatures=None,
         # AnimeStudio acquires the same mutex in its own process. Finish native
         # effect builds before taking the source locks for package publication.
         phase = time.perf_counter()
-        effect_builds = addon.effect_editor.build_attachments(effect_roots or ())
+        effect_builds = addon.effect_editor.build_attachments(effect_roots or (), primary)
         effect_build_ms = (time.perf_counter() - phase) * 1000
         packages.update(Path(request.portable_payload['source']).resolve()
                         for _,request in effect_builds)
@@ -1489,6 +1592,7 @@ def export_native_package(addon, destination, mesh_objects, *, armatures=None,
                 physics_objects=physics_objects, lod_levels=lod_levels,
                 include_switches=include_switches, source_baseline=source_baseline,
                 resource_cache=cache, effect_builds=effect_builds, animation_mod=animation_mod,
+                active_groups=active_groups,
                 started=started, effect_build_ms=effect_build_ms)
     finally:
         for stream, _signature, _result in cache['__frozen_files__'].values():
@@ -1499,7 +1603,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                           source_package, effect_builds, started, effect_build_ms, armatures=None,
                           physics_objects=None, lod_levels=None,
                           include_switches=True, source_baseline='', resource_cache=None,
-                          animation_mod=None):
+                          animation_mod=None, active_groups=()):
     import bpy
     detail = dict(meshSnapshot=0., materialTexture=0., meshEncoding=0., effect=effect_build_ms, effectAuthor=0., writeAuthor=0.)
     snapshot_hits = snapshot_misses = 0
@@ -1507,12 +1611,13 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
     physics_resources = []
     if bpy.context.mode != 'OBJECT': raise ValueError('请回到物体模式后导出')
     objects = list(mesh_objects)
-    physics_objects = list(physics_objects or [])
+    physics_objects = [obj for obj in physics_objects or () if not obj.eiem_physics.mesh_cloth]
     if not objects and animation_mod is None: raise ValueError('Format 3 导出需要至少一个 EFF Mesh')
     source = modules['author_source'].AuthorSource(source_package,
                 modules['author_source'].AuthorCore(dll))
     destination = Path(destination).resolve()
     resource_cache = resource_cache if resource_cache is not None else {}
+    header = None
     if (destination/'mod.ini').is_file():
         header = configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
         header.optionxform = str
@@ -1526,6 +1631,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
         raise ValueError('不能覆盖原生来源目录')
     preserved_controls = None if animation_mod else preserved_controls_for_objects(objects)
     program_source = control_program_source(preserved_controls)
+    script_version = export_script_version(bpy.context.scene, header, (preserved_controls or {}).get('script_version', 0))
     rule_bindings = list((preserved_controls or {}).get('program_rule_bindings', {}).values())
     program_materials = control_program_materials(program_source) | {
         binding['material'] for binding in rule_bindings if binding['target'].startswith('material.')}
@@ -1548,15 +1654,12 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
         if lod_levels:
             plan = addon.expand_lod_plan(plan, lod_levels)
         target_groups = [(group[0], group) for group in plan['sources']]
+    originals = {addon.mesh_export_template(view) for view in plan['objects']
+                 if view not in plan['hidden']}
     material_switch_by_object_slot = {}
     material_switch_definitions = []
     seen_material_switches = set()
-    material_families = ([ [obj] for obj in plan['objects']] if animation_mod else plan['sources'])
-    for family in material_families:
-        if not family:
-            continue
-        canonical = min(family, key=lambda obj: addon.mesh_lod_level(obj) or 0)
-        original = addon.mesh_export_template(canonical)
+    for original in sorted(originals, key=lambda obj: obj.name_full):
         claimed_slots = set()
         for group in original.eiem_material_switches:
             definition = addon.material_switch_definition(group)
@@ -1564,16 +1667,13 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                 raise ValueError('材质切换组 ID 重复，请重新创建该组')
             if definition['slot'] in claimed_slots:
                 raise ValueError(original.name + ' 的同一材质槽不能配置多个切换组')
+            if definition['slot'] >= len(original.material_slots):
+                raise ValueError(original.name + ' 缺少材质切换目标槽')
             seen_material_switches.add(definition['identity'])
             claimed_slots.add(definition['slot'])
             definition['variable'] = '$material_' + definition['identity']
-            definition['mesh'] = original
             material_switch_definitions.append(definition)
-            for view in family:
-                target_mesh = addon.mesh_export_template(view)
-                if definition['slot'] >= len(target_mesh.material_slots):
-                    raise ValueError(target_mesh.name + ' 缺少材质切换目标槽')
-                material_switch_by_object_slot[(target_mesh.as_pointer(), definition['slot'])] = definition
+            material_switch_by_object_slot[(original.as_pointer(), definition['slot'])] = definition
     encode = modules['type_tree'].encode
     # Image sections are package-local.  Restrict lookup to the source package
     # being exported so a second imported Mod with the same section/path
@@ -1600,18 +1700,14 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
             continue
         images[section] = image
     selected_materials = set()
-    for view in objects:
-        original = addon.mesh_export_template(view)
+    for original in originals:
         for slot in {polygon.material_index for polygon in original.data.polygons}:
-            if slot >= len(original.data.materials) or original.data.materials[slot] is None:
-                continue
             switch = material_switch_by_object_slot.get((original.as_pointer(), slot))
             if switch:
                 selected_materials.update(addon.material_switch_export_options(switch,include_switches))
-            else:
-                selected_materials.add(original.data.materials[slot])
+            elif slot < len(original.material_slots) and original.material_slots[slot].material:
+                selected_materials.add(original.material_slots[slot].material)
     material_sections = material_ids(selected_materials)
-    addon.material_animation.register_action_tracks(selected_materials)
     parts, materials, textures, rules = [], {}, {}, []
     exported_parameters = {}
     texture_inputs = {}
@@ -1620,19 +1716,21 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
     validate_export_material_sources(source, selected_materials, material_sources)
     snapshots, part_cache, snapshot_rigs = {}, {}, {}
     skin_cache = {}
-    switches = [dict(variable=var, label=group.name, key=key, stateCount=len(states),
-                     stateValues=addon.switch_state_values(group), default=default)
-                for group, states, default, key, var in plan['groups']]
+    from . import eiem_shortcut_ui
+    switch_defs = eiem_shortcut_ui.add_operation_groups(bpy.context.scene, plan['groups'], active_groups)
+    switches = [addon.controls.switch_record(row) for row in switch_defs]
+    shortcut_actions = (eiem_shortcut_ui.export_actions(bpy.context.scene, switch_defs, active_groups)
+                        if include_switches else ())
+    linked_materials = {row[3] for row in shortcut_actions if row[2] == 'cycle'}
     if include_switches:
-        switches.extend(dict(variable=row['variable'], label=row['label'], key=row['key'],
+        switches.extend(dict(variable=row['variable'], label=row['label'],
+                             key='' if row['identity'] in linked_materials else row['key'],
                              stateCount=len(row['options']), stateValues=list(range(len(row['options']))),
                              default=row['default']) for row in material_switch_definitions)
     if animation_mod and animation_mod.additive and animation_mod.visibility_key and include_switches:
         switches.append(dict(variable='$show_animation_models', label='显示追加模型',
                              key=animation_mod.visibility_key, stateCount=2,
                              default=0))
-    originals = {addon.mesh_export_template(view) for view in plan['objects']
-                 if view not in plan['hidden']}
     armatures={next((modifier.object for modifier in original.modifiers
                      if modifier.type=='ARMATURE' and modifier.object),None)
                for original in originals}
@@ -1725,7 +1823,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                     cache = []
                     splits = list(split_material(snapshots[identity]))
                     for slot, author in splits:
-                        mat = original.data.materials[slot] if slot < len(original.data.materials) else None
+                        mat = original.material_slots[slot].material if slot < len(original.material_slots) else None
                         if mat is None: raise ValueError(original.name+' 缺少材质槽 '+str(slot))
                         switch = material_switch_by_object_slot.get((identity, slot))
                         variants = (addon.material_switch_export_options(switch,include_switches)
@@ -1873,7 +1971,10 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
             if mat and mat.as_pointer() not in seen_materials and mat.as_pointer() in material_sections:
                 seen_materials.add(mat.as_pointer());material_clips.extend(addon.material_animation.export_clips(mat,material_sections[mat.as_pointer()],addon,include_switches))
         phase = time.perf_counter()
-        effects=addon.effect_editor.export_attachments(objects,parts,addon,effect_builds)
+        effects=addon.effect_editor.export_attachments(objects,part_cache,addon,effect_builds,source.package)
+        if not include_switches:
+            for effect in effects:
+                effect['keys'] = []
         detail['effect'] += (time.perf_counter()-phase)*1000
         for rule in rules:
             base=min(rule['targets'],key=lambda t:t['level'])
@@ -1910,7 +2011,8 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                     for weight, slot in zip(weights, slots) if weight > 0)
         bone_tables = {}
         for group in (bpy.context.scene.objects if animation_mod else bpy.data.objects):
-            if group.eiem_physics.kind != 'GROUP' or group in physics_objects:
+            if (group.eiem_physics.kind != 'GROUP' or group.eiem_physics.mesh_cloth or
+                    group in physics_objects):
                 continue
             rig = group.eiem_physics.rig
             if rig not in used_by_rig or (animation_mod and rig not in companion_physics_rigs):
@@ -1957,8 +2059,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                     modules['author_format3'].part_resource_id(part_id)
                     for part_id in rule['parts']]) for rule in rules]
                 targets = {group['id']: physics.group_mesh_targets(
-                               group, mesh_bones, published_rules, published_parts)
-                           for group in document['groups']}
+                    group, mesh_bones, published_rules, published_parts) for group in document['groups']}
                 data = physics.build_resource(source, evidence, document, skeleton, targets)
                 resource_id = 'ResourcePhysics' + document['id']
                 document['skeleton'] = 'skeletons/physics_' + document['id'] + '.skeleton'
@@ -2025,6 +2126,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
             preserved_bindings=(preserved_controls['bindings'] if preserved_controls else None),
             key_switch_enabled=(preserved_controls['key_switch_enabled'] if preserved_controls else True),
             control_program_source=material_parameter_program(program_source, exported_parameters, rule_bindings),
+            shortcut_actions=shortcut_actions, script_version=script_version,
             texture_template=next((t for t in templates if t['kind'] == 'Texture2D'), None))
         eiem_effect_author_resources.finalize_author_resources(format3_staging,effects,written)
         detail['writeAuthor'] = (time.perf_counter() - phase) * 1000
@@ -2034,6 +2136,8 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                 native_textures, format3_staging)
         except (OSError, ValueError) as error:
             raise ValueError('Format 3 native author writer could not complete: ' + str(error)) from error
+        control_baseline = merge_export_controls(format3_staging, destination, bpy.context.scene,
+                                                 script_version, header, program_source)
         manifest = modules['author_format3'].read_format3_directory(format3_staging, tool)
         format3_done = time.perf_counter()
         source.assert_current()
@@ -2053,10 +2157,13 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
 
         package = publish(format3_staging, destination, publication_reader,
                           candidate=manifest)
+        if control_baseline is not None:
+            bpy.context.scene['eiem_export_control_baseline'] = control_baseline
         _prune_texture_compression_cache()
         publish_done = time.perf_counter()
         return dict(meshes=len(native_meshes), materials=len(materials),
-                    textures=len(native_textures), textureBindings=len(textures),
+                    textures=sum(name.casefold().endswith('.dds') for name in package['_files']),
+                    textureBindings=len(textures),
                     skeletons=exported_skeletons, physics=exported_physics, format=3,
                     rules=len(rules), nativeSubmission=True,
                     exportSeconds=time.perf_counter()-started,

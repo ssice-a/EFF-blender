@@ -9,10 +9,13 @@ import bpy
 
 
 addon_path, evidence, output = map(Path, sys.argv[sys.argv.index("--") + 1:])
-spec = importlib.util.spec_from_file_location("eiem_mapping_test", addon_path)
-addon = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = addon
-spec.loader.exec_module(addon)
+spec = importlib.util.spec_from_file_location(
+    "eiem_mapping_test", addon_path.with_name("__init__.py"),
+    submodule_search_locations=[str(addon_path.resolve().parent)])
+package = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = package
+spec.loader.exec_module(package)
+addon = package.eiem_blender_addon
 addon.register()
 try:
     native = addon.physics_authoring.native

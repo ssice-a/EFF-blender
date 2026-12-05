@@ -10,11 +10,15 @@ from pathlib import Path
 
 MAGIC = b"EFFPHYS\0"
 VERSION = 5  # Version 2 belongs to the native source-graph format.
+MESH_VERSION = 6
 COORDINATE = "unity-y-up-left-handed"
 PARAMETERS = ("gravity", "stablizationTimeAfterReset", "gravityFalloff",
               "blendWeight", "animationPoseRatio")
 DEFAULTS = dict(zip(PARAMETERS, (9.8, 0.1, 0.0, 1.0, 0.0)))
+MESH_CLOTH = 0
 BONE_CLOTH = 1
+BONE_SPRING = 10
+BONE_CONNECTION_MODES = (0, 1, 2, 3)
 ROLES = ("FIXED", "MOVE", "IGNORE")
 SHAPES = ("SPHERE", "CAPSULE")
 LIMIT = 16 * 1024 * 1024
@@ -36,8 +40,15 @@ def default_radius():
     ], "preInfinity": 2, "postInfinity": 2, "rotationOrder": 4}
 
 
+def cloth_transition_keys():
+    keys = default_radius()["keys"]
+    for index, key in enumerate(keys):
+        key.update(value=float(index), inSlope=1.0, outSlope=1.0)
+    return keys
+
+
 def default_bone_cloth():
-    """Authoring initial values for the editable BeyondBoneCloth fields."""
+    """Shared authoring values for the editable BeyondBoneCloth fields."""
     def curve(value):
         flat = default_radius()
         return {"value": value, "useCurve": False, "curve": {
@@ -49,6 +60,7 @@ def default_bone_cloth():
 
     return {
         "clothType": BONE_CLOTH,
+        "connectionMode": 0,
         **DEFAULTS,
         "gravityDirection": {"x": 0.0, "y": -1.0, "z": 0.0},
         "damping": curve(0.05),
@@ -81,6 +93,18 @@ def default_bone_cloth():
         "cullingSettings": {"cameraCullingMode": 30, "cameraCullingMethod": 0,
                             "distanceCullingLength": limit(30.0), "distanceCullingFadeRatio": 0.2},
     }
+
+
+def default_mesh_cloth(*, transition=False):
+    values = default_bone_cloth()
+    values["clothType"] = MESH_CLOTH
+    values["reductionSetting"] = {"simpleDistance": 0.0, "shapeDistance": 0.0}
+    if transition:
+        motion = values["motionConstraint"]
+        motion["useMaxDistance"] = True
+        motion["maxDistance"]["useCurve"] = True
+        motion["maxDistance"]["curve"]["m_Curve"] = cloth_transition_keys()
+    return values
 
 
 def require(condition, message):
@@ -139,7 +163,7 @@ def native_parameter(value):
 
 def validate(document, bone_paths=None):
     keys(document, "version purpose coordinate backend id skeleton groups colliders", "document")
-    require(type(document["version"]) is int and document["version"] == VERSION,
+    require(type(document["version"]) is int and document["version"] in (VERSION, MESH_VERSION),
             "unsupported version")
     require(document["purpose"] == "authoring", "unsupported resource purpose")
     require(document["coordinate"] == COORDINATE and document["backend"] == "BeyondDynamicBone",
@@ -185,13 +209,48 @@ def validate(document, bone_paths=None):
             require(collider["span"] >= abs(collider["radius"] - collider["endRadius"]),
                     "centered capsule cannot represent the requested cap-centre span")
     used_colliders = set()
+    mesh_claims = {}
     for group in groups:
+        mesh_group = "meshParts" in group
         keys(group, "id name nodes parameters colliders" +
              " radius" +
-             " nativeParameters", "group")
+             " nativeParameters" + (" meshParts" if mesh_group else ""), "group")
         unique(group)
         nodes = group["nodes"]
-        require(isinstance(nodes, list) and 2 <= len(nodes) <= 16384, "a chain needs 2..16384 nodes")
+        if mesh_group:
+            require(document["version"] == MESH_VERSION and nodes == [],
+                    "MeshCloth groups require version 6 and use vertices")
+            parts = group["meshParts"]
+            require(isinstance(parts, dict) and parts, "MeshCloth has no mesh parts")
+            roles = set()
+            for part, points in parts.items():
+                string(part, "MeshCloth part")
+                require(isinstance(points, list) and points, "MeshCloth part has no vertices")
+                by_position = {}
+                for vertex in points:
+                    require(isinstance(vertex, (list, tuple)) and len(vertex) == 4, "invalid MeshCloth vertex")
+                    vector(vertex[:3], 3)
+                    role = vertex[3]
+                    require(type(role) is int and role in (0, 1, 2), "invalid MeshCloth vertex role")
+                    # Native selection coordinates are float32, including when
+                    # validation runs before the author document is encoded.
+                    position = struct.unpack("<3f", struct.pack("<3f", *vertex[:3]))
+                    require(by_position.setdefault(position, role) == role,
+                            "coincident MeshCloth vertices have differing roles")
+                    roles.add(role)
+                claims = mesh_claims.setdefault(part, {})
+                for position, role in by_position.items():
+                    if role == 0:
+                        continue
+                    previous = claims.get(position)
+                    if previous is None:
+                        claims[position] = (role, group["name"])
+                    else:
+                        require(previous[0] == role == 1, "MeshCloth vertex overlap in %s: %s / %s" %
+                                (part, previous[1], group["name"]))
+            require({1, 2} <= roles, "MeshCloth needs fixed and moving vertices")
+        else:
+            require(isinstance(nodes, list) and 2 <= len(nodes) <= 16384, "a chain needs 2..16384 nodes")
         node_paths = set()
         for node in nodes:
             keys(node, "bone role", "node")
@@ -201,11 +260,11 @@ def validate(document, bone_paths=None):
         roots = [n for n in nodes if n["bone"] == "" or n["bone"].rsplit("/", 1)[0]
                  not in node_paths or "/" not in n["bone"] and "" not in node_paths]
         root_paths = {node["bone"] for node in roots}
-        require(bool(roots) and all(node["role"] == "FIXED" for node in roots),
+        require(mesh_group or bool(roots) and all(node["role"] == "FIXED" for node in roots),
                 "each chain root must be fixed")
         require(all(node["role"] != "FIXED" or node["bone"] in root_paths for node in nodes),
                 "only chain roots can be fixed")
-        require(any(n["role"] == "MOVE" for n in nodes), "a chain needs a moving node")
+        require(mesh_group or any(n["role"] == "MOVE" for n in nodes), "a chain needs a moving node")
         keys(group["parameters"], " ".join(PARAMETERS), "parameters")
         for name, value in group["parameters"].items():
             number(value, maximum=1.0 if name in PARAMETERS[2:] else 3.4028234663852886e38)
@@ -241,6 +300,9 @@ def validate(document, bone_paths=None):
             native_parameter(parameter)
             require(parameter["path"] not in native_paths, "duplicate native parameter path")
             native_paths.add(parameter["path"])
+            if parameter["path"] == "serializeData.connectionMode":
+                require(not parameter["floating"] and parameter["value"] in BONE_CONNECTION_MODES,
+                        "invalid BoneCloth connection mode")
         refs = group["colliders"]
         require(isinstance(refs, list) and len(refs) <= 4096 and all(isinstance(r, str) for r in refs),
                 "invalid collider references")
@@ -309,6 +371,14 @@ def encode(document):
     for g in document["groups"]:
         w.string(g["id"])
         w.string(g["name"])
+        if document["version"] == MESH_VERSION:
+            parts = g.get("meshParts", {})
+            w.value("I", len(parts))
+            for part, points in parts.items():
+                w.string(part)
+                w.value("I", len(points))
+                for point in points:
+                    w.value("3fB", *point)
         w.value("I", len(g["nodes"]))
         for node in g["nodes"]:
             w.string(node["bone"])
@@ -337,7 +407,7 @@ def decode(data):
     r = Reader(data)
     require(r.raw(8) == MAGIC, "invalid magic")
     version, = r.value("I")
-    require(version == VERSION, "unsupported version")
+    require(version in (VERSION, MESH_VERSION), "unsupported version")
     d = {"version": version}
     for key in ("purpose", "coordinate", "backend", "id", "skeleton"):
         d[key] = r.string()
@@ -355,6 +425,15 @@ def decode(data):
     d["groups"] = []
     for _ in range(r.count(1024)):
         g = {"id": r.string(), "name": r.string(), "nodes": []}
+        if version == MESH_VERSION:
+            parts = {}
+            for _ in range(r.count(4096)):
+                part = r.string()
+                require(part not in parts, "duplicate MeshCloth part")
+                count = r.count((len(r.data) - r.offset) // 13)
+                parts[part] = [r.value("3fB") for _ in range(count)]
+            if parts:
+                g["meshParts"] = parts
         for _ in range(r.count(16384)):
             bone, role = r.string(), r.value("B")[0]
             require(role < len(ROLES), "invalid node role")

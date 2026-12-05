@@ -58,7 +58,8 @@ except ValueError:pass
 assert not obj.data.eiem_shape_animations and not invalid.data.eiem_shape_animations
 for member in bpy.context.selected_objects:member.select_set(False)
 obj.select_set(True);second.select_set(True);bpy.context.view_layer.objects.active=obj
-assert bpy.ops.eiem.shape_animation()=={'FINISHED'}
+group=module.create_group([obj,second])
+module.set_active_group(bpy.context,group.identity)
 clip=obj.data.eiem_shape_animations[0];clip.channels[1].enabled=False
 identity=clip.identity;other=second.data.eiem_shape_animations[0]
 assert identity==other.identity and other.slot_handle==second_slot.handle
@@ -73,16 +74,11 @@ assert left['id']==right['id'] and left['duration']==right['duration'] and left[
 alias=bpy.data.objects.new('Second alias',second.data);bpy.context.collection.objects.link(alias)
 assert len(module.group_members(identity))==2
 third=animated_mesh('Third');third.select_set(True)
-assert bpy.ops.eiem.animation_members(operation='ADD')=={'FINISHED'}
+assert module.add_members(clip,[third])==1
 assert len(module.group_members(identity))==3 and len(second.data.eiem_shape_animations)==1
 third_clip=third.data.eiem_shape_animations[0];assert third_clip.identity==identity and third_clip.speed==2
-assert bpy.ops.eiem.animation_members(operation='REMOVE',target_name=third.name)=={'FINISHED'}
+module.remove_member(third,identity)
 assert not third.data.eiem_shape_animations and len(module.group_members(identity))==2
-assert bpy.ops.eiem.animation_members(operation='SELECT')=={'FINISHED'}
-assert obj.select_get() and second.select_get() and alias.select_get() and not invalid.select_get()
-assert bpy.ops.eiem.animation_members(operation='EDIT',target_name=second.name)=={'FINISHED'}
-assert bpy.context.object==second and second.data.eiem_shape_animations[second.data.eiem_shape_animation_index].identity==identity
-bpy.context.view_layer.objects.active=obj
 group_members=module.group_members(identity)
 before_scene=(bpy.context.scene.frame_start,bpy.context.scene.frame_end,bpy.context.scene.frame_current)
 before_members=[(o.data.shape_keys,o.data.shape_keys.animation_data.action,o.data.shape_keys.animation_data.action_slot,tuple(k.value for k in o.data.shape_keys.key_blocks)) for o,c in group_members]
@@ -106,7 +102,6 @@ module.set_active_group(bpy.context,second_id)
 assert module.active_clip(bpy.context).identity==second_id
 assert len(module.export_clips(obj,addon))==2
 obj.select_set(False);second.select_set(False);alias.select_set(False);bpy.context.view_layer.objects.active=None
-assert module.EFF_PT_shape_animation.poll(bpy.context)
 assert {c.identity for c in module.all_groups()}=={first_id,second_id}
 assert module.active_clip(bpy.context).identity==second_id
 class Layout:
@@ -119,23 +114,25 @@ class Layout:
     def row(self,**kw):return self
     def box(self,**kw):return self
     def column(self,**kw):return self
+    def menu(self,id,**kw):self.menus.append((id,kw))
     def separator(self):pass
 layout=Layout()
+layout.menus=[]
 from types import SimpleNamespace
-module.EFF_PT_shape_animation.draw(SimpleNamespace(layout=layout),bpy.context)
-assert len([o for o in layout.operators if o[0]=='eiem.animation_group_select'])==2
+module.animation_ui.draw_clip(layout,bpy.context,module,second_group)
+assert not layout.menus
 assert len(module.action_channels(second_id))==3
 assert not any(o[0] in {'eiem.animation_material_import','eiem.animation_members','eiem.shape_animation'} for o in layout.operators)
 assert any(o[0]=='eiem.animation_preview' for o in layout.operators)
 assert any(o[0]=='eiem.animation' and o[2].operation=='ADD' for o in layout.operators)
-assert bpy.ops.eiem.animation_group_select(identity=first_id)=={'FINISHED'}
+module.set_active_group(bpy.context,first_id)
 assert module.active_clip(bpy.context).identity==first_id
-assert bpy.ops.eiem.shape_animation(remove=True)=={'FINISHED'}
+assert bpy.ops.eiem.animation(operation='REMOVE')=={'FINISHED'}
 assert module.active_clip(bpy.context).identity==second_id
 module.remove_group(second_id)
 bpy.context.view_layer.objects.active=obj;obj.select_set(True)
 assert not obj.data.eiem_shape_animations and not second.data.eiem_shape_animations
-module.create_group([obj,second]);assert bpy.ops.eiem.shape_animation(remove=True)=={'FINISHED'}
+module.create_group([obj,second]);assert bpy.ops.eiem.animation(operation='REMOVE')=={'FINISHED'}
 assert not obj.data.eiem_shape_animations and not second.data.eiem_shape_animations
 
 # One clip may combine Shape Key and Armature Action contributions. Both

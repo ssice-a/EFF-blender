@@ -322,6 +322,7 @@ for item in (new, bpy.data.objects[source_name], bpy.data.objects[collider_name]
     for tab in ("STRUCTURE", "DYNAMICS", "COLLISION", "ADVANCED"):
         bpy.context.scene.eiem_physics_editor_tab = tab
         editor.EFF_PT_physics_editor.draw(panel, bpy.context)
+bpy.context.scene.eiem_physics_group = new
 bpy.context.scene.eiem_physics_editor_search = "wind.influence"
 assert bpy.context.scene.eiem_physics_editor_tab == "DYNAMICS"
 addon.unregister()

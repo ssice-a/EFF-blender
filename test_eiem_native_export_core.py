@@ -107,8 +107,9 @@ class NativeExportCoreTests(unittest.TestCase):
                 self.assertIn(child.returncode, (0, 42))
                 return child.returncode == 0
 
-            def build_effects(scopes):
+            def build_effects(scopes, baseline):
                 self.assertEqual(scopes, [root])
+                self.assertEqual(baseline, source)
                 self.assertTrue(child_can_lock_source(), 'effect compiler cannot acquire its source')
                 return [(root, SimpleNamespace(portable_payload=effect.state))]
 
@@ -757,6 +758,8 @@ class NativeExportCoreTests(unittest.TestCase):
         definition = validate(group)
         self.assertEqual((definition['slot'], definition['default'], definition['key']), (1, 1, 'F7'))
         self.assertEqual(definition['options'], [first, alternate])
+        group.key = ''
+        self.assertEqual(validate(group)['key'], '')
         options = addon_function('material_switch_export_options', {},
                                  Path(__file__).with_name('eiem_blender_controls.py'))
         self.assertEqual(options(definition, True), [first, alternate])
@@ -991,6 +994,7 @@ class NativeExportCoreTests(unittest.TestCase):
     def test_material_render_queue_flows_from_blender_override(self):
         namespace = dict(json=json, parse_json_property=lambda material, key, default:
                          json.loads(material.get(key, json.dumps(default))))
+        namespace['preview_material_images'] = lambda material: {}
         namespace['material_editor'] = SimpleNamespace(features=SimpleNamespace(
             actual_render_queue=lambda material, baseline: int(material.get('eiem_render_queue', 2000))))
         payload = addon_function('material_override_payload', namespace)
@@ -1696,7 +1700,9 @@ class NativeExportCoreTests(unittest.TestCase):
                                   view_layer=SimpleNamespace(update=lambda: calls.append('update')))
         namespace = dict(bpy=SimpleNamespace(context=context), sys=sys,
                          __name__=__name__, _EXPORT_IN_PROGRESS=False, _EXPORT_SKELETON_TOKENS=None,
-                         )
+                         effect_editor=SimpleNamespace(export_roots=lambda roots: []),
+                         shortcut_ui=SimpleNamespace(select_groups=lambda *args: [],
+                                                     referenced_effects=lambda *args: []))
 
         def fail(*args, **kwargs):
             self.assertTrue(namespace['_EXPORT_IN_PROGRESS'])

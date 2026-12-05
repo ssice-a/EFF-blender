@@ -30,15 +30,17 @@ try:
     for frame,value in ((0,0.0),(100,360.0)):
         row.scalar=value
         row.keyframe_insert(data_path='scalar',frame=frame)
+    action=material.animation_data.action
+    assert bpy.ops.eiem.animation(operation='IMPORT', action_name=action.name)=={'FINISHED'}
     armatures=[modifier.object for modifier in mesh.modifiers
                if modifier.type=='ARMATURE' and modifier.object]
     result=addon.export_package(destination,[mesh],armatures=armatures,
         source_baseline=str(source),include_switches=True)
     if len(material.eiem_material_animations)!=1:
-        raise AssertionError('Export must register the existing material Action in the EFF animation group')
+        raise AssertionError('The explicitly added material Action must keep one EFF binding')
     clip=material.eiem_material_animations[-1]
-    if (clip.identity,clip.source_path,clip.property,clip.source_mode)!=(
-            'UVRotate_MainTex',f'eiem_editor_values[{row_index}].scalar',
+    if (clip.label,clip.source_path,clip.property,clip.source_mode)!=(
+            action.name,f'eiem_editor_values[{row_index}].scalar',
             '_MainTexUVRotateMat','UV_ANGLE'):
         raise AssertionError('Existing UV rotation Action was mapped incorrectly')
     if (clip.start,clip.end)!=(0,100):

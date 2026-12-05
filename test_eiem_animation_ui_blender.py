@@ -39,10 +39,21 @@ try:
     for other in bpy.context.selected_objects:other.select_set(False)
     obj.select_set(True)
     bpy.context.view_layer.objects.active=obj;bpy.context.scene.render.fps=30
-    assert bpy.ops.eiem.animation(operation='CREATE')=={'FINISHED'}
+    assert not model.all_groups() and not bpy.context.scene.eiem_shortcut_commands
+    assert model.animation_ui.action_has_keys(action)
+    assert not model.animation_ui.action_has_keys(bpy.data.actions.new('Empty Action'))
+    assert bpy.ops.eiem.animation(operation='ATTACH_SELECTED')=={'FINISHED'}
     clip=model.active_clip(bpy.context);identity=clip.identity
     assert model.create_action([rig]).identity==identity
     assert len(model.all_groups())==1
+    assert not bpy.context.scene.eiem_shortcut_commands
+    switch = addon.create_switch_group('Mixed Action Switch', 'F8', [obj])
+    assert bpy.ops.eiem.shortcut_command(kind='ANIMATION', target=identity)=={'FINISHED'}
+    command, = bpy.context.scene.eiem_shortcut_commands
+    assert command.group == switch and command.kind == 'ANIMATION' and command.target == identity
+    clip.enabled = False
+    assert not addon.shortcut_ui.export_actions(bpy.context.scene, active_groups=[switch])
+    clip.enabled = True
     assert clip.label=='MixedAction' and (clip.start,clip.end)==(1,31)
     assert {row['kind'] for row in model.action_channels(identity)}=={'SHAPE','BONE','MATERIAL'}
     assert {row['action'] for row in model.action_channels(identity)}=={action}
@@ -93,6 +104,7 @@ try:
         def __init__(self):self.properties=[];self.operators=[];self.labels=[]
         def row(self,**kwargs):return self
         def box(self):return self
+        def menu(self,*args,**kwargs):pass
         def label(self,**kwargs):self.labels.append(kwargs.get('text',''))
         def separator(self):pass
         def operator(self,name,**kwargs):
@@ -102,11 +114,10 @@ try:
             self.properties.append(name)
     layout=Layout()
     with patch.object(model,'action_channels',side_effect=AssertionError('Panel enumerated Action channels')):
-        model.EFF_PT_shape_animation.draw(SimpleNamespace(layout=layout),bpy.context)
-    assert layout.properties.count('hotkey')==1
-    assert all(name in {'eiem.animation','eiem.animation_group_select','eiem.animation_key','eiem.animation_preview','eiem.import_vmd'}
+        model.animation_ui.draw_clip(layout,bpy.context,model,clip)
+    assert 'hotkey' not in layout.properties
+    assert all(name in {'eiem.animation','eiem.animation_preview'}
                for name,_ in layout.operators)
-    assert any(name=='eiem.import_vmd' for name,_ in layout.operators)
     assert any(name=='eiem.animation_preview' for name,_ in layout.operators)
     assert any(name=='eiem.animation' and getattr(op,'operation',None)=='EDIT' for name,op in layout.operators)
     assert any(name=='eiem.animation' and getattr(op,'operation',None)=='ADD' for name,op in layout.operators)
@@ -114,7 +125,7 @@ try:
     assert 'eiem_animation_show_channels' not in layout.properties
     model.bone_member_clip(identity,rig).game_clock=True
     mixed_layout=Layout()
-    model.EFF_PT_shape_animation.draw(SimpleNamespace(layout=mixed_layout),bpy.context)
+    model.animation_ui.draw_clip(mixed_layout,bpy.context,model,clip)
     assert 'game_clock' in mixed_layout.properties
     assert any('关闭「跟随游戏动作」' in label for label in mixed_layout.labels)
     model.bone_member_clip(identity,rig).game_clock=False
@@ -146,7 +157,8 @@ try:
     assert all(target.animation_data.action==action for target,_ in targets)
 
     # Importing a listed Action binds every supported slot in a single step.
-    assert bpy.ops.eiem.animation(operation='IMPORT',action_name=action.name)=={'FINISHED'}
+    assert not bpy.context.scene.eiem_shortcut_commands
+    assert bpy.ops.eiem.animation(operation='IMPORT',action_name=action.name,switch_group=switch.name)=={'FINISHED'}
     assert {row['kind'] for row in model.action_channels(model.active_clip(bpy.context).identity)}=={'SHAPE','BONE','MATERIAL'}
     extra=obj.shape_key_add(name='Extra')
     extra.keyframe_insert('value',frame=1);extra.value=1;extra.keyframe_insert('value',frame=31)
@@ -165,7 +177,7 @@ try:
     for selected in bpy.context.selected_objects:selected.select_set(False)
     rig.select_set(True);partner.select_set(True)
     bpy.context.view_layer.objects.active=rig
-    assert bpy.ops.eiem.animation(operation='CREATE')=={'FINISHED'}
+    assert bpy.ops.eiem.animation(operation='ATTACH_SELECTED', switch_group=switch.name)=={'FINISHED'}
     first=model.active_clip(bpy.context)
     assert first.identity!=original and model.source_actions(first.identity)=={action,partner_action}
     first.hotkey='F7'
@@ -175,7 +187,7 @@ try:
     partner.pose.bones['Root'].location.y=-1
     partner.pose.bones['Root'].keyframe_insert('location',frame=31)
     alternative=partner.animation_data.action
-    assert bpy.ops.eiem.animation(operation='CREATE')=={'FINISHED'}
+    assert bpy.ops.eiem.animation(operation='ATTACH_SELECTED', switch_group=switch.name)=={'FINISHED'}
     second=model.active_clip(bpy.context);second.hotkey='F7'
     assert second.identity!=first.identity
     assert model.source_actions(second.identity)=={action,alternative}
@@ -183,7 +195,7 @@ try:
     assert len(model.all_groups())==3
     lead_skeleton,partner_skeleton='Lead','Partner'
     records={rig:addon.skeleton_author_nodes(rig),partner:addon.skeleton_author_nodes(partner)}
-    export=addon.eiem_animation_mod.Export(obj,'Fixture',15,'',True)
+    export=addon.eiem_animation_mod.Export(obj,'',True)
     tracks,_,_=export.compile(addon,[],rig,records,{rig:lead_skeleton,partner:partner_skeleton},True)
     state=author_format3._controls_resource('Takes',[],[],[],[],bone_animations=tracks,return_state=True)
     for clip in (first,second):
@@ -191,5 +203,13 @@ try:
         assert result['key']=='F7' and result['clock']=='clip'
         assert {row['skeleton'] for row in result['boneTracks']}=={lead_skeleton,partner_skeleton}
     assert not any(row[0].startswith('KeyAnimation') for row in state['bindings'])
+    for identity in [entry.identity for entry in model.all_groups()]:
+        model.remove_group(identity)
+    assert rig.animation_data.action and partner.animation_data.action
+    try:
+        export.compile(addon,[],rig,records,{rig:lead_skeleton,partner:partner_skeleton},True)
+        raise AssertionError('Unlisted Action was exported from the selected rigs')
+    except ValueError as error:
+        assert '加入并启用' in str(error)
     print('PASS animation groups: reuse the lead Action with alternative partner Actions and compile both shared-key takes')
 finally:addon.unregister()

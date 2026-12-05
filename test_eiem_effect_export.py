@@ -116,6 +116,7 @@ class StandaloneEffectExportTests(unittest.TestCase):
         manifest = author_format3.read_format3_directory(destination)
         self.assertEqual(manifest['modType'], 'effect')
         self.assertEqual(manifest['modId'], destination.name)
+        self.assertIn('script_version=1', (destination / 'mod.ini').read_text(encoding='utf-8'))
         self.assertEqual((destination / 'notes.txt').read_bytes(), b'keep')
 
     def test_rejects_duplicate_effect_identity_before_writing(self):

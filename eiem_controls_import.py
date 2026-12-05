@@ -3,6 +3,8 @@
 import hashlib
 import json
 import math
+import re
+import uuid
 
 import bpy
 from mathutils import Matrix, Quaternion, Vector
@@ -29,6 +31,147 @@ def expression_tuple(node):
         raise ValueError("Unsupported Format 3 visibility operator: " + operator)
     return (operators[operator], 0.0, "", expression_tuple(node[1]),
             expression_tuple(node[2]))
+
+
+def _terms(expression, operator):
+    if expression[0] == operator:
+        yield from _terms(expression[3], operator)
+        yield from _terms(expression[4], operator)
+    else:
+        yield expression
+
+
+def split_switch_visibility(expression, variable, values):
+    """Extract one authored equality or OR of equalities from an AND chain."""
+    selected = None
+    remainder = None
+    for term in _terms(expression, 'and'):
+        if variable not in _expression_variables(term):
+            remainder = term if remainder is None else ('and', 0.0, '', remainder, term)
+            continue
+        if selected is not None:
+            return None
+        selected = set()
+        for choice in _terms(term, 'or'):
+            left, right = choice[3:]
+            if (choice[0] != 'equal' or left[0] != 'variable' or left[2] != variable
+                    or right[0] != 'number' or right[1] not in values):
+                return None
+            selected.add(right[1])
+    return None if selected is None else (selected, remainder)
+
+
+def _expression_variables(expression):
+    if expression is not None:
+        if expression[0] == 'variable':
+            yield expression[2]
+        yield from _expression_variables(expression[3])
+        yield from _expression_variables(expression[4])
+
+
+def material_switch_candidates(resources, targets_by_part, meshes, payloads, saved):
+    """Identify the Parts emitted for the options of one Blender material slot."""
+    families = {}
+    part_uses = {}
+    for section, row in resources.items():
+        if section.startswith('Part') and row.get('mesh') in meshes:
+            part_uses.setdefault(row['mesh'], []).append(section)
+            match = re.fullmatch(r'(Part.+)_switch_(?:[0-9a-f]{16}_)?([0-9]+)', section)
+            if match:
+                families.setdefault(match[1], []).append((int(match[2]), section))
+    candidates = {}
+    for base, family in families.items():
+        family.sort()
+        if len(family) < 2 or [index for index, _ in family] != list(range(len(family))):
+            continue
+        sections = [section for _, section in family]
+        rows = [resources[section] for section in sections]
+        names = [row['mesh'] for row in rows]
+        options = [meshes[name].data.materials[0] if meshes[name].data.materials else None
+                   for name in names]
+        if (any(part_uses[name] != [section] for name, section in zip(names, sections))
+                or any(option is None for option in options) or len(set(options)) != len(options)
+                or base in resources or any(row.get('material_slot', '0') != '0' for row in rows)):
+            continue
+        common = [{k: v for k, v in row.items() if k not in {'mesh', 'material', 'visible'}}
+                  for row in rows]
+        targets = targets_by_part.get(sections[0])
+        if (not targets or any(targets_by_part.get(section) != targets for section in sections)
+                or any(row != common[0] for row in common)
+                or not payloads[names[0]].get('author_hash')
+                or any(payloads[name]['author_hash'] != payloads[names[0]]['author_hash']
+                       or resources[name].get('skeleton') != resources[names[0]].get('skeleton')
+                       for name in names)):
+            continue
+        if any(row.get('mesh') in names for section, row in resources.items()
+               if not section.startswith('Part')):
+            continue
+        if any(row.get('part') in sections and
+               (not section.startswith('EffectAttachment') or row['part'] != sections[0])
+               for section, row in resources.items()):
+            continue
+        refs = re.compile(r'(?<![\w.-])(?:' + '|'.join(map(re.escape, [*sections, *names])) + r')(?![\w-])')
+        if any(refs.search(raw) for raw in saved['program_source'].values()):
+            continue
+        expressions = [saved['visibility'][name]['0|' + row['material']]
+                       for name, row in zip(names, rows)]
+        variables = {variable for variable in _expression_variables(expressions[0])
+                     if re.fullmatch(r'\$material(?:_[0-9a-z]+)?', variable)}
+        for variable in variables:
+            values = range(len(family))
+            default = saved['defaults'].get(variable)
+            if (default not in values or variable not in saved['persistent']
+                    or variable in saved['controls']):
+                continue
+            bindings = [binding for binding in saved['bindings'] if binding['variable'] == variable]
+            if bindings and (len(bindings) != 1 or bindings[0]['type'] != 'cycle'
+                             or bindings[0]['speed'] != 1 or bindings[0]['values'] != list(values)):
+                continue
+            terms = [split_switch_visibility(expression, variable, values) for expression in expressions]
+            if any(term is None or term[0] != {i} or term[1] != terms[0][1]
+                   for i, term in enumerate(terms)):
+                continue
+            if any(variable in _expression_variables(expression)
+                   for name, slots in saved['visibility'].items() if name not in names
+                   for expression in slots.values()):
+                continue
+            candidates[variable] = dict(identity=uuid.uuid4().hex[:16], options=options,
+                                        default=int(default), binding=bindings[0] if bindings else None,
+                                        base=base, names=names)
+    return candidates
+
+
+def restore_material_switches(candidates, meshes, saved):
+    for variable, candidate in candidates.items():
+        name, *duplicates = candidate['names']
+        obj = meshes[name]
+        binding = candidate['binding']
+        switch = obj.eiem_material_switches.add()
+        switch.identity = candidate['identity']
+        switch.label = (binding['label'] if binding else '') or '材质方案'
+        switch.key = binding['key'] if binding else ''
+        switch.default_option = candidate['default']
+        for material in candidate['options']:
+            switch.options.add().material = material
+        obj.data.materials[0] = switch.options[switch.default_option].material
+        obj['eiem_part_section'] = candidate['base']
+        slots = saved['visibility'][name]
+        expression, = slots.values()
+        _, remainder = split_switch_visibility(expression, variable, range(len(switch.options)))
+        slots.clear()
+        if remainder is not None:
+            slots['0|'] = remainder
+        for duplicate in duplicates:
+            mesh = meshes.pop(duplicate)
+            data = mesh.data
+            bpy.data.objects.remove(mesh, do_unlink=True)
+            if not data.users:
+                bpy.data.meshes.remove(data)
+            saved['visibility'].pop(duplicate)
+        saved['defaults'].pop(variable)
+        saved['persistent'].remove(variable)
+        if binding:
+            saved['bindings'].remove(binding)
 
 
 def _action_curves(action, target_id_type, target_name):
@@ -239,6 +382,12 @@ def _restore_material_animations(state, materials, fps):
             slot for slot in action.slots if slot.handle == slot_handle)
 
 
+def effect_toggle_key(binding, variable):
+    return (binding['key'] if variable and binding['variable'] == variable and
+            binding['type'] == 'cycle' and binding['values'] == [0.0, 1.0] and
+            binding['speed'] == 1.0 and not binding['label'] else '')
+
+
 def _editable_binding(binding, state):
     """Bindings represented by editable widgets are regenerated on export."""
     for part in state["parts"].values():
@@ -262,6 +411,8 @@ def _editable_binding(binding, state):
                         for rows in endpoints.values())
                     and len({item["speed"] for rows in endpoints.values()
                              for item in rows}) <= 1)
+    if any(effect_toggle_key(binding, effect.get('variable')) for effect in state.get('effects', {}).values()):
+        return True
     return any(binding["id"] == "KeyAnimation" + clip.get('_runtimeId',clip["id"])
                and binding["variable"] == clip["speedVariable"]
                and binding["type"] == "press" and binding["key"] == clip["key"]
@@ -306,6 +457,7 @@ def restore_format3_controls(state, meshes, skeletons, skeleton_payloads,
         "program_rule_bindings": state.get('program_rule_bindings', []),
         "visibility": visibility,
         "key_switch_enabled": state.get("key_switch_enabled", True),
+        "script_version": state.get('script_version', 0),
     }, separators=(",", ":"))
     fps = scene.render.fps / scene.render.fps_base
     shape_bindings = _shape_bindings(state, meshes)

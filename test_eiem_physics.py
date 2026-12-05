@@ -314,6 +314,78 @@ bpy.ops.object.mode_set(mode="EDIT")
 for name in reversed(branch_names): rig.data.edit_bones.remove(rig.data.edit_bones[name])
 bpy.ops.object.mode_set(mode="OBJECT")
 
+# Create from an ordinary local armature, including an invalid pose selection.
+local = bpy.data.objects.new("LocalRig", bpy.data.armatures.new("LocalRig"))
+bpy.context.collection.objects.link(local)
+for item in list(bpy.context.selected_objects):
+    item.select_set(False)
+local.select_set(True)
+bpy.context.view_layer.objects.active = local
+bpy.ops.object.mode_set(mode="EDIT")
+common = local.data.edit_bones.new("RigRoot")
+common.head, common.tail = (0, 0, -1), (0, 0, 0)
+root = local.data.edit_bones.new("Fixed")
+root.parent = common
+root.head, root.tail = (0,0,0), (0,0,1)
+tip = local.data.edit_bones.new("Moving")
+tip.parent, tip.head, tip.tail = root, root.tail, (0,0,2)
+bpy.ops.object.mode_set(mode="POSE")
+assert editor.active_item(bpy.context) is None, "Other armature's Physics group was selected"
+local.pose.bones["RigRoot"].select = False
+local.pose.bones["Fixed"].select = True
+local.pose.bones["Moving"].select = False
+try:
+    bpy.ops.eiem.physics_edit(action="CREATE")
+except RuntimeError as error:
+    assert "运动骨骼" in str(error)
+else:
+    raise AssertionError("Accepted a one-bone Physics chain")
+assert local.mode == "POSE"
+local.pose.bones["Moving"].select = True
+scene.eiem_physics_visibility = "NONE"
+assert bpy.ops.eiem.physics_edit(action="CREATE") == {"FINISHED"}
+local_group = bpy.context.object
+assert local_group.eiem_physics.rig == local and not local_group.hide_get()
+assert editor.read_number(local_group, "clothType") == 1
+assert editor.has_parameter(local_group, "angleLimitConstraint.useAngleLimit")
+assert editor.has_parameter(local_group, "inertiaConstraint.worldInertia")
+assert editor.has_parameter(local_group, "colliderCollisionConstraint.friction")
+# Older author groups may be opened immediately before the deferred rebuild.
+local_group.eiem_physics.gravity = 4
+local_group.eiem_native_physics.fields.clear()
+local_group.eiem_physics.native_parameter_snapshot = ""
+editor.set_scene_preset_index(scene, preset_index)
+assert bpy.ops.eiem.physics_editor_action(action="APPLY_PRESET", target=local_group.name) == {"FINISHED"}
+assert editor.has_parameter(local_group, "angleLimitConstraint.useAngleLimit")
+local_file = output / "local-armature.physics"
+assert physics.export_physics(local_file, [local_group])["groups"] == 1
+_, local_groups = physics.import_physics(local_file)
+assert len(local_groups[0].eiem_physics.nodes) == 2
+
+# Open cloth connects two ordered roots into a surface while retaining their skin bones.
+for item in list(bpy.context.selected_objects):
+    item.select_set(False)
+local.select_set(True)
+bpy.context.view_layer.objects.active = local
+bpy.ops.object.mode_set(mode="EDIT")
+second_root = local.data.edit_bones.new("SecondFixed")
+second_root.parent = local.data.edit_bones["RigRoot"]
+second_root.head, second_root.tail = (.1, 0, 0), (.1, 0, 1)
+second_tip = local.data.edit_bones.new("SecondMoving")
+second_tip.parent, second_tip.head, second_tip.tail = second_root, second_root.tail, (.1, 0, 2)
+bpy.ops.object.mode_set(mode="OBJECT")
+surface = physics.create_group(local, [local.data.bones[name] for name in
+                                      ("Fixed", "Moving", "SecondFixed", "SecondMoving")], "Open Cloth")
+surface.eiem_physics_editor_values.p_connectionMode = "3"
+assert editor.read_number(surface, "connectionMode") == 3
+assert bpy.ops.eiem.physics_edit(action="MOVE_ROOT_UP", index=2) == {"FINISHED"}
+assert surface.eiem_physics.nodes[0].bone_id == physics.bone_id(local.data.bones["SecondFixed"])
+surface_file = output / "open-surface.physics"
+assert physics.export_physics(surface_file, [surface])["groups"] == 1
+_, surfaces = physics.import_physics(surface_file)
+assert editor.read_number(surfaces[0], "connectionMode") == 3
+assert physics.bones(surfaces[0].eiem_physics.rig)[surfaces[0].eiem_physics.nodes[0].bone_id][1][0] == "RigRoot/SecondFixed"
+
 # No native API calls, preferences, installed add-ons or game files are used.
 addon.unregister()
 print("EFF_PHYSICS_AUTHORING_OK")
