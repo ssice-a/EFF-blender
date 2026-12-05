@@ -9,16 +9,14 @@ import sys
 import bpy
 
 args = sys.argv[sys.argv.index('--') + 1:]
-mode = {'--legacy': 'LEGACY', '--v1': 'V1'}.get(args[-1])
-addon_dir, mesh_source, effect_source, compiler, output = map(Path, args[:-1] if mode else args)
+addon_dir, mesh_source, effect_source, compiler, output = map(Path, args)
 sys.path.insert(0, str(addon_dir.parent))
 package = importlib.import_module(addon_dir.name)
 package.register()
 addon = package.eiem_blender_addon
 scene = bpy.context.scene
-assert scene.eiem_export_script_version == 'AUTO'
-if mode:
-    scene.eiem_export_script_version = mode
+assert not hasattr(scene, 'eiem_export_script_version')
+scene['eiem_export_script_version'] = 2  # Legacy enum value saved by a prior add-on.
 addon.import_package(mesh_source)
 mesh = next(obj for obj in scene.objects if obj.type == 'MESH'
             and obj.data.get('eiem_section') and obj.data.materials and not obj.hide_render)
@@ -121,16 +119,15 @@ ini.read(output / 'mod.ini', encoding='utf-8')
 runtime = modules['author_format3'].read_controls_ini(output, ini, library)
 key, = runtime['bindings']
 assert key['type'] == 'cycle' and key['key'] == 'F8'
-if mode != 'LEGACY':
-    variable = key['variable']
-    rule = 'RuleShortcut_' + variable[1:]
-    assert ini['Mod']['script_version'] == '1'
-    assert ini['Parameter_' + variable[1:]]['type'] == 'int'
-    assert ini[rule]['on'] == f'parameter.changed({variable})'
-    assert 'if event.new == 0' in ini[rule]['do']
-    assert any(row['trigger'] == 'release' and row['key'] == 'F8'
-               for name, row in ini.items() if name.startswith('EventSwitch'))
-    source = f'''[ActionCustom]
+variable = key['variable']
+rule = 'RuleShortcut_' + variable[1:]
+assert ini['Mod']['script_version'] == '1'
+assert ini['Parameter_' + variable[1:]]['type'] == 'int'
+assert ini[rule]['on'] == f'parameter.changed({variable})'
+assert 'if event.new == 0' in ini[rule]['do']
+assert any(row['trigger'] == 'release' and row['key'] == 'F8'
+           for name, row in ini.items() if name.startswith('EventSwitch'))
+source = f'''[ActionCustom]
 label=Custom author button
 public=true
 code=
@@ -147,96 +144,30 @@ code=
 type=button
 action=ActionCustom
 '''
-    with (output / 'mod.ini').open('a', encoding='utf-8') as stream:
-        stream.write('\n' + source)
-    addon.export_package(output, [mesh], lod_levels=levels)
-    assert source.strip() in (output / 'mod.ini').read_text(encoding='utf-8')
-    addon.delete_switch_group(group)
-    before = set(scene.objects)
-    addon.import_package(output)
-    group = scene.eiem_switch_active
-    restored, = addon.switch_members(group)
-    commands = [item for item in scene.eiem_shortcut_commands if item.group == group]
-    assert [(item.kind, item.trigger) for item in commands] == [
-        ('ANIMATION', 'press'), ('EFFECT', 'press'), ('MATERIAL', 'press'), ('EFFECT', 'release')]
-    commands[0].animation = 'pause'
-    restored_effect, = [obj for obj in set(scene.objects) - before if obj.get('eff_effect_document')]
-    restored_effect.eff_effect.compiler = str(compiler)
-    roundtrip = output.with_name(output.name + '-roundtrip')
-    scene.eiem_export_script_version = 'AUTO'
-    addon.export_package(roundtrip, [restored], effect_roots=[restored_effect], source_baseline=str(mesh_source))
-    result = (roundtrip / 'mod.ini').read_text(encoding='utf-8')
-    assert 'script_version=1' in result
-    sections = addon.native_export._ini_sections(result)
-    for name, text in addon.native_export._ini_sections(source).items():
-        assert sections[name].strip() == text.strip(), name
-    assert f'on=parameter.changed({variable})' in result and '    pause ' in result
-    print('PASS v1 mixed switch, external source merge and editable Blender roundtrip')
-    package.unregister()
-    raise SystemExit(0)
-assert 'script_version' not in ini['Mod']
-assert ini['RuleShortcut1']['on'] == 'parameter.changed(' + key['variable'] + ')'
-assert ini['RuleShortcut1']['do'] == 'call ActionShortcut1'
-assert ini['EventSwitch2']['trigger'] == 'release' and ini['EventSwitch2']['key'] == 'F8'
-Animation, = runtime['animations'].values()
-assert not Animation['key']
-attachment, = runtime['effects'].values()
-effect_variable = attachment['variable']
-assert runtime['defaults'][effect_variable] == 0
-ops = ini['ActionShortcut1']['code'].splitlines()
-assert ops[1] == 'play ' + Animation['id']
-assert [line.strip() for line in ops[2:5]] == [
-    'if ' + key['variable'] + ' == 0', effect_variable + ' = 1', 'endif']
-assert ops[5].endswith(' + 1) % 2')
-assert ini['ActionShortcut2']['code'].strip() == effect_variable + ' = 0'
-assert {item[2] for item in addon.shortcut_ui.export_actions(
-    scene, addon.plan_switch_export([mesh])['groups'])} == {'play', 'show', 'hide', 'cycle'}
-
-package.unregister()
-package.register()
-assert len(scene.eiem_shortcut_commands) == 4
-assert all(item.group == group for item in scene.eiem_shortcut_commands)
+with (output / 'mod.ini').open('a', encoding='utf-8') as stream:
+    stream.write('\n' + source)
+addon.export_package(output, [mesh], lod_levels=levels)
+assert source.strip() in (output / 'mod.ini').read_text(encoding='utf-8')
 addon.delete_switch_group(group)
-assert not scene.eiem_shortcut_commands and mesh.name in scene.objects
-
-# Import the mixed package, edit its restored commands, and export it again.
 before = set(scene.objects)
 addon.import_package(output)
 group = scene.eiem_switch_active
 restored, = addon.switch_members(group)
-assert group.name == 'Weapon variants' and group['eiem_key'] == 'F8'
-assert [restored in addon.controls.switch_meshes(state)
-        for state in addon.switch_states(group)] == [True, False]
 commands = [item for item in scene.eiem_shortcut_commands if item.group == group]
 assert [(item.kind, item.trigger) for item in commands] == [
     ('ANIMATION', 'press'), ('EFFECT', 'press'), ('MATERIAL', 'press'), ('EFFECT', 'release')]
-variants, = restored.eiem_material_switches
-assert len(variants.options) == 2 and variants.default_option == 1
-assert restored.data.materials[0] == variants.options[1].material
-assert commands[1].state == addon.switch_states(group)[0]
-assert commands[2].target == variants.identity
 commands[0].animation = 'pause'
 restored_effect, = [obj for obj in set(scene.objects) - before if obj.get('eff_effect_document')]
 restored_effect.eff_effect.compiler = str(compiler)
-assert restored_effect.eff_effect.owner == restored
-roundtrip = output.with_name(output.name + '-mixed-roundtrip')
+roundtrip = output.with_name(output.name + '-roundtrip')
 addon.export_package(roundtrip, [restored], effect_roots=[restored_effect], source_baseline=str(mesh_source))
-again = configparser.ConfigParser(interpolation=None)
-again.optionxform = str
-again.read(roundtrip / 'mod.ini', encoding='utf-8')
-assert again['ActionShortcut1']['code'].strip().startswith('pause ')
-assert again['ActionShortcut1']['code'].splitlines()[-1].endswith(' + 1) % 2')
-assert again['EventSwitch2']['trigger'] == 'release'
-restored_runtime = modules['author_format3'].read_controls_ini(roundtrip, again, library)
-part, = {part['part'] for part in restored_runtime['effects'].values()}
-assert part in restored_runtime['parts']
-assert sorted(restored_runtime['parts'][part]['visible'] for part in restored_runtime['parts']) == [
-    '(($switch == 0) && ($material == 0))', '(($switch == 0) && ($material == 1))']
-assert restored_runtime['defaults']['$material'] == 1
-replace, = [name for name in again.sections() if name.startswith('Replace')]
-assert {name: value for name, value in ini[replace].items() if name.startswith('lod.')} == {
-    name: value for name, value in again[replace].items() if name.startswith('lod.')}
-addon.delete_switch_group(group)
+result = (roundtrip / 'mod.ini').read_text(encoding='utf-8')
+assert 'script_version=1' in result
+sections = addon.native_export._ini_sections(result)
+for name, text in addon.native_export._ini_sections(source).items():
+    assert sections[name].strip() == text.strip(), name
+assert f'on=parameter.changed({variable})' in result and '    pause ' in result
+
 
 # A pure effect group exports from the normal selection with no Mesh Part.
 bpy.ops.object.select_all(action='DESELECT')
@@ -259,9 +190,11 @@ runtime = modules['author_format3'].read_controls_ini(standalone, ini, library)
 assert ini['Mod']['type'] == 'effect' and not runtime['parts']
 key, = runtime['bindings']
 assert key['key'] == 'F9' and key['values'] == [0, 1]
-assert 'if ' + key['variable'] + ' == 1' in ini['ActionShortcut1']['code']
-assert 'if ' + key['variable'] + ' == 0' in ini['ActionShortcut1']['code']
-assert ini['RuleShortcut1']['on'] == 'parameter.changed(' + key['variable'] + ')'
+assert ini['Mod']['script_version'] == '1'
+effect_rule = 'RuleShortcut_' + key['variable'][1:]
+assert 'if event.new == 1' in ini[effect_rule]['do']
+assert 'if event.new == 0' in ini[effect_rule]['do']
+assert ini[effect_rule]['on'] == 'parameter.changed(' + key['variable'] + ')'
 addon.delete_switch_group(group)
 effect_package = standalone
 
@@ -285,6 +218,7 @@ ini = configparser.ConfigParser(interpolation=None)
 ini.optionxform = str
 ini.read(standalone / 'mod.ini', encoding='utf-8')
 runtime = modules['author_format3'].read_controls_ini(standalone, ini, library)
+assert ini['Mod']['script_version'] == '1'
 assert runtime['animations'] and not list(standalone.glob('meshes/*.effres'))
 assert ini['EventShortcut1']['key'] == 'F7' and ini['ActionShortcut1']['public'] == 'true'
 assert ini['ActionShortcut1']['code'].strip().startswith('play ')
@@ -298,22 +232,28 @@ root = addon.shortcut_ui.effect_targets(scene)[restored[0].target]
 export_again = output.with_name(output.name + '-effect-roundtrip')
 addon.export_package(export_again, [], effect_roots=[root])
 ini = configparser.ConfigParser(interpolation=None)
+ini.optionxform = str
 ini.read(export_again / 'mod.ini', encoding='utf-8')
-assert ini['KeySwitch1'][key['variable']] == '0,1'
-assert 'if ' + key['variable'] + ' == 1' in ini['ActionShortcut1']['code']
+assert ini['Mod']['script_version'] == '1'
+runtime = modules['author_format3'].read_controls_ini(export_again, ini, library)
+assert runtime['bindings'][0]['values'] == [0, 1]
+assert any('if event.new == 1' in row.get('do', '')
+           for name, row in ini.items() if name.startswith('RuleShortcut_'))
 
 # A custom consumer of a generated variable keeps the original INI and Parts.
 custom = output.with_name(output.name + '-custom')
 shutil.copytree(output, custom)
 with (custom / 'mod.ini').open('a', encoding='utf-8') as stream:
-    stream.write('\n[ActionCustom]\ncode=\n    $material = 0\n\n'
-                 '[EventCustom]\nkey=F10\ntrigger=press\naction=ActionCustom\n')
+    stream.write(f'\n[ActionCustomConsumer]\ncode=\n    {variable} = 0\n\n'
+                 '[EventCustomConsumer]\nkey=F10\ntrigger=press\naction=ActionCustomConsumer\n')
 addon.import_package(custom)
 package_collection = next(c for c in scene.collection.children_recursive
                           if c.get('eiem_collection_role') == 'PACKAGE'
                           and Path(c['eiem_author_package']) == custom.resolve())
 saved = json.loads(package_collection['eiem_controls_ini_json'])
-assert {'RuleShortcut1', 'ActionShortcut1', 'ActionCustom', 'EventCustom'} <= saved['program_source'].keys()
-assert '$material' in saved['defaults'] and len(saved['visibility']) == 2
+assert {'ActionCustomConsumer', 'EventCustomConsumer'} <= saved['program_source'].keys()
+assert scene.eiem_switch_active['eiem_runtime_switch_variable'] == variable
+assert any(item.group == scene.eiem_switch_active and item.kind == 'ANIMATION'
+           for item in scene.eiem_shortcut_commands)
 print('PASS mixed, effect-only and skeletal-animation-only switch operations')
 package.unregister()

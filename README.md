@@ -28,7 +28,7 @@ EFF panels appear in the 3D View sidebar. Move the pointer over a 3D View, press
 
 导出纯特效组时选中关联特效，导出纯动画组时选中对应骨架。混合组选择网格和动画依赖，组引用的挂载特效随包导出。快捷键操作在运行时使用 Format 3 的按键、规则和动作。特效初始外观由 **游戏中初始显示** 决定，动画初始播放由动画设置决定。
 
-**导出 Mod → INI 语法** 默认使用最新脚本语法，目前写出 `script_version=1`，要求游戏端使用 EFF v2.0.25 或更新版本。已有 Blender 工程重新导出时也采用这个默认值。需要兼容旧 DLL 时，可显式选择 **旧版兼容格式**，并使用目标 DLL 已支持的键名。
+Blender 导出的 Mod 统一写入 `script_version=1`，要求游戏端使用 EFF v2.0.25 或更新版本。从已有 `.blend` 工程重新导出也会使用这套语法。
 
 切换组的游戏按键支持录制键盘和鼠标。点旁边的编辑按钮可输入手柄或通用控制器键名，例如 `PAD_LB`、`JOY_BUTTON1`，也可输入 `Ctrl+MOUSE4` 之类的组合。使用新增键名的 Mod 需要支持这些输入的 EFF DLL。
 

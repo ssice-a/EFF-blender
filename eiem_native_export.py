@@ -368,18 +368,6 @@ def control_program_source(preserved):
     return '\n'.join(source.values()) if isinstance(source, dict) else source
 
 
-def export_script_version(scene, previous, imported=0):
-    version = previous.get('Mod', 'script_version', fallback='') if previous else ''
-    if version not in ('', str(LATEST_INI_SCRIPT_VERSION)):
-        raise ValueError('输出目录使用了不支持的 INI 脚本版本：' + version)
-    mode = getattr(scene, 'eiem_export_script_version', 'AUTO')
-    if mode == 'LEGACY':
-        if version or imported:
-            raise ValueError('当前 Mod 使用 INI 脚本 v1。兼容导出请选择未使用 v1 规则的工程和新目录。')
-        return 0
-    return 1 if mode == 'V1' else LATEST_INI_SCRIPT_VERSION
-
-
 def _ini_sections(text):
     headers = list(_CONTROL_SECTION.finditer(text))
     return {header[1]: text[header.start():headers[index + 1].start() if index + 1 < len(headers) else len(text)]
@@ -415,10 +403,8 @@ def _merge_control_section(name, base, current, generated):
     return ''.join(output)
 
 
-def merge_export_controls(staging, destination, scene, script_version, previous, imported_source=''):
+def merge_export_controls(staging, destination, scene, previous, imported_source=''):
     """Merge external edits in staging; remember generated text only after publishing."""
-    if not script_version and not (previous and previous.get('Mod', 'script_version', fallback='')):
-        return None
     marker = staging / 'mod.ini'
     text = marker.read_text(encoding='utf-8-sig')
     sections = _ini_sections(text)
@@ -428,7 +414,10 @@ def merge_export_controls(staging, destination, scene, script_version, previous,
     history = json.loads(scene.get('eiem_export_control_baseline', '{}')) if scene is not None else {}
     baseline = history.get(str(destination), {})
     if previous:
-        legacy = not previous.get('Mod', 'script_version', fallback='')
+        version = previous.get('Mod', 'script_version', fallback='')
+        if version not in ('', str(LATEST_INI_SCRIPT_VERSION)):
+            raise ValueError('输出目录使用了不支持的 INI 脚本版本：' + version)
+        legacy = not version
         existing = _ini_sections((destination / 'mod.ini').read_text(encoding='utf-8-sig'))
         for name, raw in existing.items():
             if not name.startswith(_CONTROL_PREFIXES):
@@ -550,7 +539,6 @@ def preserved_controls_for_objects(objects):
         return None
     result = dict(defaults={}, persistent=set(), bindings={}, controls={},
                   visibility={}, program_source={}, program_rule_bindings={},
-                  script_version=max(state.get('script_version', 0) for state in states),
                   key_switch_enabled=states[0]['key_switch_enabled'] if states else True)
     for state in states:
         for key, value in state.get('program_source', {}).items():
@@ -1631,7 +1619,6 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
         raise ValueError('不能覆盖原生来源目录')
     preserved_controls = None if animation_mod else preserved_controls_for_objects(objects)
     program_source = control_program_source(preserved_controls)
-    script_version = export_script_version(bpy.context.scene, header, (preserved_controls or {}).get('script_version', 0))
     rule_bindings = list((preserved_controls or {}).get('program_rule_bindings', {}).values())
     program_materials = control_program_materials(program_source) | {
         binding['material'] for binding in rule_bindings if binding['target'].startswith('material.')}
@@ -2126,7 +2113,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
             preserved_bindings=(preserved_controls['bindings'] if preserved_controls else None),
             key_switch_enabled=(preserved_controls['key_switch_enabled'] if preserved_controls else True),
             control_program_source=material_parameter_program(program_source, exported_parameters, rule_bindings),
-            shortcut_actions=shortcut_actions, script_version=script_version,
+            shortcut_actions=shortcut_actions, script_version=LATEST_INI_SCRIPT_VERSION,
             texture_template=next((t for t in templates if t['kind'] == 'Texture2D'), None))
         eiem_effect_author_resources.finalize_author_resources(format3_staging,effects,written)
         detail['writeAuthor'] = (time.perf_counter() - phase) * 1000
@@ -2137,7 +2124,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
         except (OSError, ValueError) as error:
             raise ValueError('Format 3 native author writer could not complete: ' + str(error)) from error
         control_baseline = merge_export_controls(format3_staging, destination, bpy.context.scene,
-                                                 script_version, header, program_source)
+                                                 header, program_source)
         manifest = modules['author_format3'].read_format3_directory(format3_staging, tool)
         format3_done = time.perf_counter()
         source.assert_current()
@@ -2157,8 +2144,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
 
         package = publish(format3_staging, destination, publication_reader,
                           candidate=manifest)
-        if control_baseline is not None:
-            bpy.context.scene['eiem_export_control_baseline'] = control_baseline
+        bpy.context.scene['eiem_export_control_baseline'] = control_baseline
         _prune_texture_compression_cache()
         publish_done = time.perf_counter()
         return dict(meshes=len(native_meshes), materials=len(materials),

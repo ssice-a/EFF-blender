@@ -4551,7 +4551,6 @@ class EFF_PT_export(bpy.types.Panel):
         layout = self.layout
         name_row = layout.row(align=True)
         name_row.prop(context.scene, "eiem_export_mod_name", text='Mod 文件夹名')
-        layout.prop(context.scene, 'eiem_export_script_version')
         layout.operator("eiem.export_package", text='导出所选 Mod', icon="EXPORT")
         keymap, shortcut = _export_shortcut(context)
         if shortcut is not None:
@@ -4925,7 +4924,6 @@ class EFF_OT_export(ExportHelper, bpy.types.Operator):
         name_row.prop(context.scene, "eiem_export_mod_name", text='Mod 文件夹名')
         self.layout.label(text='导出到所选目录' if existing else '名称留空时自动生成')
         self.layout.prop(context.scene, "eiem_source_baseline", text='原生来源目录')
-        self.layout.prop(context.scene, 'eiem_export_script_version')
         if self.animation_selection:
             self.layout.prop(self, 'visibility_key')
         self.layout.prop(self, "include_switches")
@@ -5349,10 +5347,6 @@ def register():
     bpy.types.Scene.eiem_export_mod_name = StringProperty(
         name="Mod folder name", default="",
         description="留空自动使用工程或特效名称；进入已有 Mod 目录时自动使用该目录名并更新")
-    bpy.types.Scene.eiem_export_script_version = EnumProperty(name='INI 语法', default='AUTO', items=(
-        ('AUTO', '最新语法', '导出 INI 脚本 v1，游戏端需要 EFF v2.0.25 或更新版本'),
-        ('V1', '固定脚本 v1', '固定使用 INI 脚本 v1，需对应的 EFF DLL 与共享作者工具'),
-        ('LEGACY', '旧版兼容格式', '使用原有 INI 控制语法')))
     bpy.types.Scene.eiem_export_last_directory = StringProperty(
         name='上次 Mod 导出目录',subtype='DIR_PATH',options={'HIDDEN'})
     bpy.types.TOPBAR_MT_file_import.append(menu_import)
@@ -5392,7 +5386,6 @@ def unregister():
     del bpy.types.Object.eiem_material_scope
     del bpy.types.Armature.eiem_bone_retargets
     del bpy.types.Scene.eiem_export_mod_name
-    del bpy.types.Scene.eiem_export_script_version
     del bpy.types.Scene.eiem_export_last_directory
     del bpy.types.Scene.eiem_source_baseline
     del bpy.types.Collection.eiem_switch_state_index

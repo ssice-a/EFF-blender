@@ -17,8 +17,7 @@ def _valid_prefab_path(value):
 
 def write_effect_directory(staging, mod_id, effects, author_format3,
                            read_native_build, format_io, animation_library=None,
-                           shortcut_actions=(), switches=(), script_version=0,
-                           prepare_controls=None):
+                           shortcut_actions=(), switches=(), prepare_controls=None):
     """Write and validate a complete standalone effect-only package."""
     staging = Path(staging).resolve()
     _require(staging.is_dir(), '特效 Mod 暂存目录不存在')
@@ -29,7 +28,7 @@ def write_effect_directory(staging, mod_id, effects, author_format3,
     author_names = set()
     # Resource assembly is shared with model Mods; effect logic owns references,
     # never a private copy of meshes, materials or texture pixels.
-    from . import eiem_effect_author_resources
+    from . import eiem_effect_author_resources, eiem_native_export
     extra_resources = eiem_effect_author_resources.merge_resource_sets(effects)
     for source in effects:
         effect = dict(source)
@@ -90,7 +89,8 @@ def write_effect_directory(staging, mod_id, effects, author_format3,
     written = author_format3.write_format3_directory(
         staging, mod_id, [], {}, [], [], switches, [], package_effects,
         author_files=author_files, mod_type='effect', extra_resources=extra_resources,
-        animation_library=animation_library, shortcut_actions=shortcut_actions, script_version=script_version)
+        animation_library=animation_library, shortcut_actions=shortcut_actions,
+        script_version=eiem_native_export.LATEST_INI_SCRIPT_VERSION)
     eiem_effect_author_resources.finalize_author_resources(staging, effects, written)
     if prepare_controls:
         prepare_controls(staging)
@@ -127,7 +127,6 @@ def publish(destination, effects, shortcut_actions=(), switches=(), scene=None):
         header = author_format3.configparser.ConfigParser(interpolation=None, delimiters=('=',), strict=True)
         header.optionxform = str
         header.read(destination / 'mod.ini', encoding='utf-8-sig')
-    script_version = eiem_native_export.export_script_version(scene, header)
     mod_id = author_format3.identifier(mod_id)
     for manifest in destination.parent.rglob('mod.ini'):
         if manifest.parent.resolve() == destination:
@@ -152,18 +151,18 @@ def publish(destination, effects, shortcut_actions=(), switches=(), scene=None):
 
         def prepare_controls(root):
             nonlocal control_baseline
-            control_baseline = eiem_native_export.merge_export_controls(root, destination, scene, script_version, header)
+            control_baseline = eiem_native_export.merge_export_controls(root, destination, scene, header)
 
         candidate = write_effect_directory(
             staging, mod_id, effects, author_format3,
             read_native_build, eiem_format, animation_library, shortcut_actions, switches,
-            script_version, prepare_controls)
+            prepare_controls)
 
         def reader(path):
             return author_format3.read_format3_directory(path, animation_library)
 
         eiem_native_export.publish(staging, destination, reader, previous=previous,
                                    candidate=candidate)
-        if scene is not None and control_baseline is not None:
+        if scene is not None:
             scene['eiem_export_control_baseline'] = control_baseline
     return False

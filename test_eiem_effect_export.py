@@ -93,6 +93,7 @@ class StandaloneEffectExportTests(unittest.TestCase):
         self.assertIn('effects/author/Weapon_FX.effres', manifest['_files'])
         ini = (self.staging / 'mod.ini').read_text(encoding='utf-8')
         self.assertIn('controls=ini', ini)
+        self.assertIn('script_version=1', ini)
         self.assertIn('bundles=ResourceEffect_Weapon_FX_0', ini)
         self.assertIn('type=effect', ini)
         self.assertIn('[AttachEffectWeaponFx]', ini)
