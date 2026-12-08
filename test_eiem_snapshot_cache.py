@@ -4,11 +4,13 @@ Run in factory-startup background Blender; saves only a generated temporary
 scene, never an author project or a game Mod.
 """
 import importlib
+import json
 from pathlib import Path
 import sys
 import tempfile
 
 import bpy
+from mathutils import Matrix
 
 
 args = sys.argv[sys.argv.index('--') + 1:]
@@ -83,6 +85,64 @@ with tempfile.TemporaryDirectory(prefix='eff-snapshot-cache-test-') as folder:
     bpy.ops.object.mode_set(mode='OBJECT')
     bpy.context.view_layer.update()
     assert addon._mesh_resource_token(obj) != token, 'rest bone matrix edit reused stale skeleton'
+    # Detect weight-only edits, including those made outside the view layer.
+    bpy.data.objects.remove(rig, do_unlink=True)
+    rig = addon.make_armature('Source Skin', {
+        'coordinate': 'unity-y-up-left-handed',
+        'nodes': [
+            ('Root', -1, (0, 0, 0), (0, 0, 0, 1), (1, 1, 1)),
+            ('Root/Second', 0, (0, 1, 0), (0, 0, 0, 1), (1, 1, 1)),
+        ],
+    }, bpy.context.scene.collection)
+    obj.modifiers['Cache Rig'].object = rig
+    group = obj.vertex_groups.new(name='Root')
+    obj['eiem_bone_paths_json'] = json.dumps(['Root', 'Root/Second'])
+    obj['eiem_bone_hashes_json'] = json.dumps([1, 2])
+    obj['eiem_bone_sources_json'] = json.dumps(
+        [['assets/test/probe.mesh', 'Probe', slot] for slot in range(2)])
+    obj['eiem_bindposes_json'] = json.dumps(
+        [[matrix[row][column] for column in range(4) for row in range(4)]
+         for matrix in (Matrix.Identity(4), Matrix.Translation((0, -1, 0)))])
+    other = obj.vertex_groups.new(name='Second')
+    group.add([0, 1, 2], 1, 'REPLACE')
+    bpy.context.view_layer.update()
+    original_skin, _ = exporter._cached_mesh_snapshot(addon, obj)
+    other.add([0], 0.5, 'REPLACE')
+    bpy.context.view_layer.update()
+    weighted, hit = exporter._cached_mesh_snapshot(addon, obj)
+    assert not hit and weighted['skin'] != original_skin['skin']
+    assert weighted == addon.write_mesh(None, obj, return_snapshot=True)
+    obj.data.vertices[0].groups[other.index].weight = 0.25
+    bpy.context.view_layer.update()
+    direct, hit = exporter._cached_mesh_snapshot(addon, obj)
+    assert not hit and direct['skin'] != weighted['skin']
+    assert direct == addon.write_mesh(None, obj, return_snapshot=True)
+
+    collection = bpy.data.collections.new('Excluded Export List')
+    bpy.context.scene.collection.children.link(collection)
+    collection.objects.link(obj)
+    bpy.context.scene.collection.objects.unlink(obj)
+    bpy.context.view_layer.update()
+    layer = bpy.context.view_layer.layer_collection.children[collection.name]
+    for export_while_excluded in (False, True):
+        included, _ = exporter._cached_mesh_snapshot(addon, obj)
+        layer.exclude = True
+        bpy.context.view_layer.update()
+        other.add([0], 0.75 if export_while_excluded else 0.9, 'REPLACE')
+        bpy.context.view_layer.update()
+        if export_while_excluded:
+            excluded, hit = exporter._cached_mesh_snapshot(addon, obj)
+            assert not hit and excluded['skin'] != included['skin']
+        layer.exclude = False
+        bpy.context.view_layer.update()
+        returned, hit = exporter._cached_mesh_snapshot(addon, obj)
+        assert not hit and returned['skin'] != included['skin']
+        assert returned == addon.write_mesh(None, obj, return_snapshot=True)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.data.collections.remove(collection)
+    for key in ('eiem_bone_paths_json', 'eiem_bone_hashes_json', 'eiem_bindposes_json',
+                'eiem_bone_sources_json'):
+        del obj[key]
     obj.modifiers.remove(obj.modifiers['Cache Rig'])
     bpy.data.objects.remove(rig, do_unlink=True)
     bpy.context.view_layer.update()
@@ -145,4 +205,6 @@ with tempfile.TemporaryDirectory(prefix='eff-snapshot-cache-test-') as folder:
 package.unregister()
 assert addon._eiem_export_dirty_depsgraph_update not in bpy.app.handlers.depsgraph_update_post
 assert addon._eiem_export_load_post not in bpy.app.handlers.load_post
-print('EFF_SNAPSHOT_CACHE_OK: open project; reuse unchanged; export edited geometry')
+assert addon._eiem_export_load_post not in bpy.app.handlers.undo_post
+assert addon._eiem_export_load_post not in bpy.app.handlers.redo_post
+print('EFF_SNAPSHOT_CACHE_OK: geometry, skin weights, and excluded collections')

@@ -72,7 +72,7 @@ def legacy_owner(item, groups):
     return owners[0] if len(owners) == 1 else None
 
 
-def export_actions(scene, switch_defs=(), active_groups=()):
+def export_actions(scene, switch_defs=(), active_groups=(), *, animation_ids=None, effect_ids=None):
     """Resolve the owning switch's key and runtime variable after export selection."""
     variables = {group: variable for group, _, _, _, variable in switch_defs}
     active = set(active_groups) | variables.keys()
@@ -80,7 +80,10 @@ def export_actions(scene, switch_defs=(), active_groups=()):
     disabled = {clip.identity for clip in _animation.all_groups(scene) if not clip.enabled}
     rows = []
     for item in scene.eiem_shortcut_commands:
-        if item.kind == 'ANIMATION' and item.target in disabled:
+        if item.kind == 'ANIMATION' and (item.target in disabled or
+                (animation_ids is not None and item.target not in animation_ids)):
+            continue
+        if item.kind == 'EFFECT' and effect_ids is not None and item.target not in effect_ids:
             continue
         group = legacy_owner(item, groups)
         verb = {'ANIMATION': item.animation, 'EFFECT': item.effect, 'MATERIAL': 'cycle'}[item.kind]
@@ -99,7 +102,7 @@ def export_actions(scene, switch_defs=(), active_groups=()):
     return rows
 
 
-def select_groups(scene, meshes, rigs, effect_roots):
+def select_groups(scene, meshes, rigs, effect_roots, *, animation_ids=None):
     from . import eiem_effect_mounts
 
     selected = {obj for obj in meshes if not obj.hide_render}
@@ -114,6 +117,8 @@ def select_groups(scene, meshes, rigs, effect_roots):
     owners = set(rigs) | {obj.find_armature() for obj in selected} | eiem_effect_mounts.dependencies(effect_roots)
     for obj in owners - {None}:
         targets['ANIMATION'].update(clip.identity for clip in obj.eiem_bone_animations if clip.enabled)
+    if animation_ids is not None:
+        targets['ANIMATION'].intersection_update(animation_ids)
 
     active = {group for group in groups if selected.intersection(controls.switch_members(group))}
     for item in scene.eiem_shortcut_commands:
@@ -342,7 +347,7 @@ def _cycle_switch_plans(parser, source, saved, animation_ids, effect_ids, materi
         if binding['type'] != 'cycle' or not re.fullmatch(r'\$switch(?:_[0-9a-z]+)?', variable):
             continue
         parameter = 'Parameter_' + variable[1:]
-        v1 = saved.get('script_version') == 1 and parameter in parser
+        v1 = saved.get('script_version', 0) >= 1 and parameter in parser
         values = binding['values']
         default = saved['defaults'].get(variable)
         if v1 and (set(parser[parameter]) != {'variable', 'type', 'default', 'min', 'max', 'persist'}
@@ -422,7 +427,7 @@ def _apply_cycle_switches(scene, plans, saved, meshes, scope):
         label, key = binding['label'], canonical_key(binding['key'])
         group = controls.create_switch_group(label, key, scene=scene)
         group['eiem_import_id'] = scope
-        if saved.get('script_version') == 1:
+        if saved.get('script_version', 0) >= 1:
             group['eiem_runtime_switch_variable'] = variable
         states = controls.switch_states(group)
         for index in range(len(states), len(values)):
@@ -476,6 +481,7 @@ def _event_switch_plans(parser, source, animation_ids, effect_ids, material_ids)
 def restore_actions(scene, source, animation_ids, effect_ids, scope, saved, meshes, material_ids):
     """Edit exported shortcut lists in Blender and preserve other INI verbatim."""
     parser = configparser.ConfigParser(interpolation=None, delimiters=('=',))
+    parser.optionxform = str
     parser.read_string('\n'.join(source.values()))
     while True:
         cycles = list(_cycle_switch_plans(parser, source, saved, animation_ids, effect_ids, material_ids, meshes))

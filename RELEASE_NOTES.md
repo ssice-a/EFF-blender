@@ -1,4 +1,13 @@
-# EFF Blender v0.50.36 (local)
+# EFF Blender v0.50.43
+
+- 「导出」页签提供「导出所选 Mod」与「按列表导出」。「Mod 包详细」页签保存可手动增减的网格、骨架、特效、动画与物理组清单。
+- 重复导出时复用未修改的贴图转换结果和网格文件。同一游戏目标下的相同网格共用一份资源，材质方案和网格副本各自保留 Part。
+- 两个入口使用 Format 3 的 INI 脚本 v2（`script_version=2`）与紧凑装配（`assembly_version=1`），需要 **EFF v2.0.26 或更新版本**及配套共享作者工具。材质参数和材质关键帧导出为 `[Rule…]`。升级旧包的导出语法时，选齐资源后完整导出一次。
+- 多骨骼粒子特效共用一份压缩的作者快照。新版插件可继续导入旧快照。重新导出后，`author=` 写在挂载关系上，`author_mount=` 指向副挂点。
+- 新增可配置 VMD 表情查表（`vmd_face_map.json` / `EFF_VMD_FACE_MAP/1`，支持自定义映射表、原生通道直通与 Avatar 感知回退）以及「游戏表情通道」手动 K 帧与权重预览面板，可将具体原生表情通道关键帧写入动作并随 Mod 导出。
+- 改进重命名 Mod 目录导出时的控制声明比对，避免因多行缩进差异或改名复用历史基线触发误报冲突；新建切换组改为直接录制游戏快捷键，切换组款式支持点击手柄上下移动/滚轮/方向键及右侧 `↑`/`↓` 调序，并在「EFF 形态键控制」面板恢复独立增/减方向按键录制与速度设置。
+
+## EFF Blender v0.50.36 (local)
 
 - Material animation contributions retain their own Action and slot. Switching or clearing the editor's active Action cannot change previously registered samples; deleted live channels remain omitted.
 - Imported mixed animation channels retain one shared playback group, compatible sample-rate settings and their original INI variable names on re-export.

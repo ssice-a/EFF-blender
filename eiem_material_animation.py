@@ -71,37 +71,43 @@ def source_action(material,clip,strict=False):
     return resolved[0] if resolved else None
 
 
+def parameter_track(material, key):
+    """Describe a shader parameter independently of its RNA row index."""
+    from . import eiem_material_features as features
+
+    prefix, _, shader_property = key.partition('.')
+    kind = {'eiem_float': 'FLOAT', 'eiem_color': 'COLOR', 'eiem_value4': 'VECTOR'}.get(prefix)
+    if kind is None or key not in material:
+        return None
+    mode = 'DIRECT'
+    angle = next((fields for fields in features.VFX_UV.values() if fields[2] == shader_property), None)
+    if angle:
+        shader_property = angle[3]
+        if 'eiem_value4.' + shader_property not in material:
+            return None
+        kind, mode = 'VECTOR', 'UV_ANGLE'
+    if shader_property.startswith(('_Use', '_Enable')) or shader_property in {
+            '_ZWrite', '_ZTest', '_Cull', '_SrcBlend', '_DstBlend', '_AlphaSrcBlend',
+            '_AlphaDstBlend', '_SurfaceType', '_QueueOffset', '_AlphaClip'}:
+        return None
+    return dict(property=shader_property, kind=kind, source_mode=mode, source_key=key)
+
+
 def discover_action_tracks(material,action=None,slot_handle=None):
     if action is None and (not material.animation_data or not material.animation_data.action):
         raise ValueError(material.name+' 没有可读取的材质 Action')
-    from . import eiem_material_features as features
     buckets={}
     for curve in action_curves(material,action,slot_handle):
         match=_CURVE_PATH.fullmatch(curve.data_path)
         if not match:continue
         index=int(match.group(1))
         if index>=len(material.eiem_editor_values):continue
-        row=material.eiem_editor_values[index];key=row.key
-        if key.startswith('eiem_float.'):
-            shader_property=key.split('.',1)[1];kind='FLOAT';mode='DIRECT'
-        elif key.startswith('eiem_color.'):
-            shader_property=key.split('.',1)[1];kind='COLOR';mode='DIRECT'
-        elif key.startswith('eiem_value4.'):
-            shader_property=key.split('.',1)[1];kind='VECTOR';mode='DIRECT'
-        else:continue
-        angle=next(((slot,fields) for slot,fields in features.VFX_UV.items()
-                    if fields[2]==shader_property),None)
-        if angle:
-            slot,fields=angle
-            shader_property=fields[3]
-            if 'eiem_value4.'+shader_property not in material:continue
-            kind='VECTOR';mode='UV_ANGLE'
-        if shader_property.startswith(('_Use','_Enable')) or shader_property in {
-                '_ZWrite','_ZTest','_Cull','_SrcBlend','_DstBlend','_AlphaSrcBlend',
-                '_AlphaDstBlend','_SurfaceType','_QueueOffset','_AlphaClip'}:continue
-        bucket=buckets.setdefault(shader_property,dict(property=shader_property,kind=kind,
-            source_mode=mode,source_key=key,curves={}))
-        if bucket['kind']!=kind or bucket['source_mode']!=mode:
+        track = parameter_track(material, material.eiem_editor_values[index].key)
+        if track is None:
+            continue
+        shader_property = track['property']
+        bucket = buckets.setdefault(shader_property, dict(track, curves={}))
+        if bucket['kind'] != track['kind'] or bucket['source_mode'] != track['source_mode']:
             raise ValueError('一个材质参数存在不兼容的动画类型：'+shader_property)
         if curve.array_index in bucket['curves']:
             raise ValueError('材质 Action 有重复参数频道：'+shader_property)
@@ -138,7 +144,7 @@ def pending_action_tracks(material):
     if not animation or not animation.action:return []
     handle=getattr(getattr(animation,'action_slot',None),'handle',0)
     existing={(clip.source_path,clip.property) for clip in material.eiem_material_animations
-              if (binding:=resolve_source_action(material,clip)) is not None
+              if not clip.linked_source and (binding:=resolve_source_action(material,clip)) is not None
               and binding==(animation.action,handle)}
     return [item for item in discover_action_tracks(material)
             if (next(iter(item['curves'].values())).data_path,item['property']) not in existing]
@@ -185,6 +191,9 @@ class EFF_PG_material_animation(bpy.types.PropertyGroup):
     runtime_variables:StringProperty(options={'HIDDEN'})
     action:PointerProperty(name='源 Action',type=bpy.types.Action)
     source_bound:BoolProperty(options={'HIDDEN'})
+    linked_source:BoolProperty(options={'HIDDEN'})
+    source_material:PointerProperty(type=bpy.types.Material, options={'HIDDEN'})
+    target_field:StringProperty(options={'HIDDEN'})
     slot_handle:IntProperty(options={'HIDDEN'})
     label:StringProperty(name='名称',default='材质动画',update=sync_settings)
     enabled:BoolProperty(name='导出',default=True,update=sync_settings)
@@ -245,8 +254,8 @@ def import_action(material,identity='',settings=None,scene=None,tracks=None):
 def remove_track(material,identity,property_name=None):
     """Retire binding metadata while keeping source editor keyframes intact."""
     collections=[]
-    bindings={binding for clip in material.eiem_material_animations
-              if (binding:=resolve_source_action(material,clip)) is not None}
+    bindings={binding for clip in material.eiem_material_animations if not clip.linked_source
+              and (binding:=resolve_source_action(material,clip)) is not None}
     animation=material.animation_data
     if animation and animation.action:bindings.add((animation.action,getattr(animation.action_slot,'handle',0)))
     for action,handle in bindings:
@@ -276,7 +285,70 @@ def remove_track(material,identity,property_name=None):
         max(0,len(material.eiem_material_animations)-1))
 
 
-def action_tracks(material,strict=True):
+def linked_parameter_key(track):
+    return track['source_key'] or {'FLOAT': 'eiem_float.', 'COLOR': 'eiem_color.',
+                                   'VECTOR': 'eiem_value4.'}[track['kind']] + track['property']
+
+
+def linked_target_track(material, track):
+    key = linked_parameter_key(track)
+    target = parameter_track(material, key)
+    if target is None and not track['source_key'] and track['kind'] == 'COLOR':
+        target = parameter_track(material, 'eiem_value4.' + track['property'])
+    return target if target and all(target[field] == track[field] for field in
+                                    ('property', 'kind', 'source_mode')) else None
+
+
+def add_linked_track(material, source, source_clip, track, identity, settings):
+    source_action, handle = resolve_source_action(source, source_clip, strict=True)
+    source_field = track['source_path'].rpartition('.')[2]
+    field = source_field if _CURVE_PATH.fullmatch(track['source_path']) else (
+        'scalar' if track['kind'] == 'FLOAT' else 'vector4')
+    _addon.material_editor._row(material, linked_parameter_key(track))
+    clip = material.eiem_material_animations.add()
+    clip.identity, clip.action, clip.slot_handle = identity, source_action, handle
+    clip.source_bound = clip.linked_source = True
+    clip.source_material = source
+    # An empty source key identifies an imported collection-backed curve.
+    clip.source_key, clip.source_mode = track['source_key'], track['source_mode']
+    clip.property, clip.kind, clip.target_field = track['property'], track['kind'], field
+    for key, value in settings.items():
+        setattr(clip, key, value)
+    clip.name = clip.label
+    material.eiem_material_animation_index = len(material.eiem_material_animations) - 1
+
+
+def _linked_track(material, clip, strict):
+    source = clip.source_material
+    if not source or not clip.action:
+        if strict:
+            raise ValueError(material.name + '：共享材质曲线的源材质或 Action 已删除')
+        return None
+    # Direct curves are resolved through their source material's rows. Imported
+    # curves instead address the source clip collection and can move on removal.
+    if clip.source_key:
+        tracks = discover_action_tracks(source, clip.action, clip.slot_handle)
+    else:
+        tracks = [track for member, track in action_tracks(
+            source, strict=False, animation_ids={clip.identity}, include_linked=False)
+            if resolve_source_action(source, member) == (clip.action, clip.slot_handle)]
+    track = next((track for track in tracks if
+                  (track['source_key'], track['property'], track['kind'], track['source_mode'])
+                  == (clip.source_key, clip.property, clip.kind, clip.source_mode)), None)
+    if track is None:
+        if strict:
+            raise ValueError(material.name + '：源曲线已丢失，请重新绑定 ' + clip.property)
+        return None
+    target = linked_target_track(material, track)
+    index = material.eiem_editor_values.find(target['source_key']) if target else -1
+    if index < 0:
+        if strict:
+            raise ValueError(material.name + '：共享动画目标参数已丢失或类型已变化：' + clip.property)
+        return None
+    return dict(track, source_path=f'eiem_editor_values[{index}].{clip.target_field}')
+
+
+def action_tracks(material, strict=True, *, animation_ids=None, include_linked=True):
     """Read live curves; stored rows supply playback settings, never a whitelist.
 
     Keep old collection-backed animation values readable without requiring
@@ -285,12 +357,18 @@ def action_tracks(material,strict=True):
     clips=list(material.eiem_material_animations)
     result=[];bindings={}
     for clip in clips:
+        if animation_ids is not None and clip.identity not in animation_ids:continue
         if strict and not clip.enabled:continue
+        if clip.linked_source:
+            track = _linked_track(material, clip, strict) if include_linked else None
+            if track is not None:
+                result.append((clip, track))
+            continue
         resolved=resolve_source_action(material,clip,strict=strict)
         if resolved:
             action,handle=resolved
-            bindings.setdefault((action,handle),[]).append(clip)
-    for (action,handle),members in bindings.items():
+            bindings.setdefault((clip.identity,action,handle),[]).append(clip)
+    for (_identity,action,handle),members in bindings.items():
         for track in discover_action_tracks(material,action,handle):
             path=next(iter(track['curves'].values())).data_path
             clip=next((c for c in members if c.source_key==track['source_key'] and c.property==track['property']),members[0])
@@ -307,8 +385,8 @@ def action_tracks(material,strict=True):
     return result
 
 
-def export_clips(material,mid,addon,include_hotkeys=True):
-    clips=[(c,track) for c,track in action_tracks(material) if c.enabled]
+def export_clips(material,mid,addon,include_hotkeys=True,*,animation_ids=None):
+    clips=[(c,track) for c,track in action_tracks(material,animation_ids=animation_ids) if c.enabled]
     if not clips:return []
     scene=bpy.context.scene;fps=scene.render.fps/scene.render.fps_base;result=[]
     grouped={}

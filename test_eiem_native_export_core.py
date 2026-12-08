@@ -19,6 +19,8 @@ import numpy as np
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 ADDON = Path(__file__).with_name('eiem_blender_addon.py')
 
 
@@ -86,6 +88,179 @@ def addon_function(name, namespace, path=ADDON):
 
 
 class NativeExportCoreTests(unittest.TestCase):
+    def test_export_finish_ignores_texture_size_advice_but_keeps_review_warnings(self):
+        tree = ast.parse(ADDON.read_text('utf-8'))
+        operator = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                        and node.name == 'EFF_OT_export')
+        finish = next(node for node in operator.body if isinstance(node, ast.FunctionDef)
+                      and node.name == '_finish')
+        scope = {'Path': Path}
+        exec(compile(ast.Module(body=[finish], type_ignores=[]), str(ADDON), 'exec'), scope)
+        reports = []
+        subject = SimpleNamespace(_destination='mods/example', report=lambda kind, msg: reports.append((kind, msg)))
+        context = SimpleNamespace(scene=SimpleNamespace())
+        stats = dict(exportSeconds=1, textureWarnings=[('Texture', 'Mask', '2048x2048', 'Resize', False)])
+        review = SimpleNamespace(issues=[])
+        scope['_finish'](subject, context, stats, review)
+        self.assertEqual(reports[-1][0], {'INFO'})
+        self.assertFalse(review.issues)
+        review.issues.append(('Mesh', 'Part', 'Unused slot', 'Check mesh', False))
+        scope['_finish'](subject, context, stats, review)
+        self.assertEqual(reports[-1][0], {'WARNING'})
+        self.assertIn('Unused slot', reports[-1][1])
+
+    def test_partial_update_reuses_identical_dds_without_claiming_the_published_id(self):
+        from tools.nativepack import author_format3
+
+        original = ('[Mod]\nformat=3\nid=example\n\n[TextureClothes]\n'
+                    'dds=textures/clothes.dds\nsource.path=assets/clothes.dds\n'
+                    'source.asset=Clothes\nlinear=0\nfilter=1\n')
+        pixels = dds_bc7(4, 4, b'\0' * 16)
+        with tempfile.TemporaryDirectory() as folder:
+            destination, staging = (Path(folder) / name for name in ('published', 'staging'))
+            (destination / 'textures').mkdir(parents=True)
+            (destination / 'textures/clothes.dds').write_bytes(pixels)
+            previous = exporter.read_export_ini(original)
+            profile = dict(ddsSourcePath='author.dds', sourcePath='assets/clothes.dds',
+                           sourceAsset='Clothes', colorSpace=1, filter=1, wrap=0,
+                           aniso=1, mipBias=0, ddsHash=hashlib.sha256(pixels).hexdigest().upper())
+            for overrides, expected in (({}, 'TextureClothes'),
+                                        ({'filter': 2}, 'TextureImported'),
+                                        ({'colorSpace': 0}, 'TextureImported'),
+                                        ({'sourceAsset': 'Other'}, 'TextureImported'),
+                                        ({'ddsHash': hashlib.sha256(pixels + b'x').hexdigest().upper()}, 'TextureImported')):
+                with self.subTest(overrides=overrides):
+                    textures = {'TextureImported': dict(profile, **overrides)}
+                    binding = {'property': '_BaseMap', 'texture': 'TextureImported'}
+                    identities = {}
+                    reused = exporter.export_update.reuse_published_dds(
+                        destination, previous, {'MaterialCloth': {'textureEdits': [binding]}}, textures, identities)
+                    self.assertEqual(list(textures), [expected])
+                    self.assertEqual(binding['texture'], expected)
+                    self.assertEqual(identities, {})
+                    self.assertEqual(reused, {expected} if not overrides else set())
+            staging.mkdir()
+            (staging / 'mod.ini').write_text(original.replace('linear=0', 'linear=false'), encoding='utf-8')
+            exporter.export_update.merge(staging, destination, original, author_format3, exporter,
+                                         reused_dds={'TextureClothes'})
+            self.assertEqual((staging / 'mod.ini').read_text(encoding='utf-8'), original)
+            self.assertEqual((staging / 'textures/clothes.dds').read_bytes(), pixels)
+
+    def test_partial_update_keeps_the_published_template_of_a_shared_dds(self):
+        from tools.nativepack import author_format3
+
+        original = ('[Mod]\nformat=3\nid=example\n\n[TextureShared]\n'
+                    'dds=textures/shared.dds\nsource.path=assets/first.dds\nsource.asset=First\n')
+        candidate = original.replace('assets/first.dds', 'assets/second.dds').replace('asset=First', 'asset=Second')
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / 'published'
+            staging = Path(folder) / 'staging'
+            for root, marker in ((destination, original), (staging, candidate)):
+                (root / 'textures').mkdir(parents=True)
+                (root / 'mod.ini').write_text(marker, encoding='utf-8')
+                (root / 'textures/shared.dds').write_bytes(b'pixels')
+            exporter.export_update.merge(staging.resolve(), destination.resolve(), original,
+                                         author_format3, exporter, preserve_controls=True)
+            self.assertEqual((staging / 'mod.ini').read_text(encoding='utf-8'), original)
+
+    def test_export_preserves_handwritten_timeline_referenced_by_rule(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination, staging = root / 'installed', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            ini = '[Mod]\nformat=3\nscript_version=2\ncontrols=ini\n'
+            rule = '[RulePlay]\non=key.press(F7)\ndo=play TimelinePair\n'
+            timeline = '[TimelinePair]\nclips=Motion,Face\n'
+            marker = staging / 'mod.ini'
+            marker.write_text(ini, encoding='utf-8')
+            (destination / 'mod.ini').write_text(ini + '\n' + rule + '\n' + timeline, encoding='utf-8')
+            previous = exporter.configparser.ConfigParser(interpolation=None)
+            previous.read(destination / 'mod.ini', encoding='utf-8')
+
+            exporter.merge_export_controls(staging, destination, {}, previous)
+
+            merged = marker.read_text(encoding='utf-8')
+            self.assertIn(rule, merged)
+            self.assertIn(timeline, merged)
+
+    def test_merge_export_controls_ignores_multiline_indentation_difference_without_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination, staging = root / 'endminFsfw', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            header = '[Mod]\nformat=3\nid=gly\nscript_version=2\ncontrols=ini\n'
+            disk_rule = (
+                '[RuleSkirtFrontOuter]\n'
+                'source=BoneSkirtRightThigh\n'
+                'target=BoneSkirtFrontOuter\n'
+                'limits=0,134\n'
+                'do=\n'
+                '\tlet lift = max(0, source.angle)\n'
+                '\ttarget.rotation_offset = 1.12 * lift\n'
+            )
+            gen_rule = disk_rule.replace('\n\t', '\n    ')
+            (destination / 'mod.ini').write_text(header + '\n' + disk_rule, encoding='utf-8')
+            marker = staging / 'mod.ini'
+            marker.write_text(header.replace('id=gly', 'id=endminFsfw') + '\n' + gen_rule, encoding='utf-8')
+            previous = exporter.read_export_ini((destination / 'mod.ini').read_text(encoding='utf-8'))
+
+            exporter.merge_export_controls(staging, destination, {}, previous)
+
+            merged = marker.read_text(encoding='utf-8')
+            self.assertIn('\tlet lift = max(0, source.angle)', merged)
+
+    def test_merge_export_controls_reuses_baseline_after_mod_folder_rename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_dir = root / 'gly'
+            renamed_dir = root / 'endminFsfw'
+            staging = root / 'staging'
+            renamed_dir.mkdir()
+            staging.mkdir()
+            header = '[Mod]\nformat=3\nid=gly\nscript_version=2\ncontrols=ini\n'
+            base_rule = (
+                '[RuleSkirtFrontOuter]\n'
+                'source=BoneSkirtRightThigh\n'
+                'target=BoneSkirtFrontOuter\n'
+                'limits=0,134\n'
+                'do=\n'
+                '    let lift = max(0, source.angle)\n'
+                '    target.rotation_offset = 1.12 * lift\n'
+            )
+            # User hand-edited rotation multiplier on disk AND renamed folder gly -> endminFsfw.
+            edited_disk_rule = base_rule.replace('    ', '\t').replace('1.12', '1.25')
+            # Blender edited limits while leaving do= unchanged from baseline.
+            blender_rule = base_rule.replace('limits=0,134', 'limits=0,140')
+            (renamed_dir / 'mod.ini').write_text(header + '\n' + edited_disk_rule, encoding='utf-8')
+            marker = staging / 'mod.ini'
+            marker.write_text(header.replace('id=gly', 'id=endminFsfw') + '\n' + blender_rule, encoding='utf-8')
+            previous = exporter.read_export_ini((renamed_dir / 'mod.ini').read_text(encoding='utf-8'))
+            scene = {
+                'eiem_export_control_baseline': json.dumps({str(old_dir): {'RuleSkirtFrontOuter': base_rule}}),
+                'eiem_export_resource_ids': json.dumps({str(old_dir): {'mod': 'gly', 'ids': {'PartA': 'PartA'}}}),
+            }
+
+            exporter.merge_export_controls(staging, renamed_dir, scene, previous)
+
+            merged = marker.read_text(encoding='utf-8')
+            self.assertIn('limits=0,140', merged)
+            self.assertIn('1.25 * lift', merged)
+
+            # A genuine semantic conflict with no baseline must still be rejected.
+            (renamed_dir / 'mod.ini').write_text(header + '\n' + edited_disk_rule, encoding='utf-8')
+            marker.write_text(header.replace('id=gly', 'id=endminFsfw') + '\n' + blender_rule, encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '控制声明冲突'):
+                exporter.merge_export_controls(staging, renamed_dir, {}, previous)
+
+            # Resource ID history also survives the folder rename.
+            _, reused_ids = exporter.export_resource_ids(scene, renamed_dir, previous)
+            self.assertEqual(reused_ids, {})
+            with_part = exporter.read_export_ini((renamed_dir / 'mod.ini').read_text(encoding='utf-8') + '\n[PartA]\nmesh=M\n')
+            _, reused_ids = exporter.export_resource_ids(scene, renamed_dir, with_part)
+            self.assertEqual(reused_ids, {'PartA': 'PartA'})
+
     @unittest.skipUnless(os.name == 'nt', 'uses the AnimeStudio source mutex')
     def test_mixed_export_builds_effects_before_locking_their_source(self):
         from tools.nativepack import author_source
@@ -107,18 +282,20 @@ class NativeExportCoreTests(unittest.TestCase):
                 self.assertIn(child.returncode, (0, 42))
                 return child.returncode == 0
 
-            def build_effects(scopes, baseline):
+            def build_effects(scopes, baseline, *, owners):
                 self.assertEqual(scopes, [root])
                 self.assertEqual(baseline, source)
+                self.assertEqual(list(owners), [])
                 self.assertTrue(child_can_lock_source(), 'effect compiler cannot acquire its source')
-                return [(root, SimpleNamespace(portable_payload=effect.state))]
+                return [(root, None, SimpleNamespace(portable_payload=effect.state))]
 
             def publish_under_lock(*args, **kwargs):
                 self.assertEqual([item[0] for item in kwargs['effect_builds']], [root])
                 self.assertFalse(child_can_lock_source(), 'author package is unprotected')
                 return 'published'
 
-            addon = SimpleNamespace(effect_editor=SimpleNamespace(build_attachments=build_effects))
+            addon = SimpleNamespace(effect_editor=SimpleNamespace(build_attachments=build_effects),
+                                    mesh_export_template=lambda obj: obj)
             with (patch.object(exporter, 'baseline_for', return_value=source),
                   patch.object(exporter, 'pack_modules', return_value=({'author_source': author_source}, None)),
                   patch.object(exporter, '_export_native_package', side_effect=publish_under_lock)):
@@ -177,26 +354,18 @@ class NativeExportCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '作者材质槽编号无效'):
             exporter.inherited_source_material_slot(-1)
 
-    def test_material_scope_uses_target_mesh_and_original_renderer_slot(self):
-        path = 'assets/mesh/cloth.mesh'
-        visible = dict(identity='visible', type='Material', name='Visible',
-                       logicalPath='assets/materials/visible.mat')
-        shadow = dict(identity='shadow', type='Material', name='Shadow',
-                      logicalPath='assets/materials/shadow.mat')
-        source = source_stub(dict(identity='mesh'), [visible, shadow])
-        source.tree = lambda row: SimpleNamespace(
-            data={'m_CastShadows': SimpleNamespace(data=row['native'])})
-
-        def renderer(mode, identity, slot):
-            return dict(native=mode, materials=[dict(
-                slot=slot, pointer=dict(resolved=True, identity=identity))])
-
-        uses = {'mesh': [renderer(0, 'visible', 0), renderer(3, 'shadow', 2)]}
-        targets = [(path, 'Cloth')]
-        self.assertEqual(exporter.material_slot_bindings(source, uses, targets, 0, 'visible'),
-                         [(path, 'Cloth', visible['logicalPath'], 'Visible')])
-        self.assertEqual(exporter.material_slot_bindings(source, uses, targets, 0, 'shadows'),
-                         [(path, 'Cloth', shadow['logicalPath'], 'Shadow')])
+    def test_material_scope_only_preserves_explicit_original_slot_filters(self):
+        ordinary = {'material': 'MaterialClothes'}
+        exporter.apply_part_material_scope(ordinary, {}, 'visible')
+        self.assertEqual(ordinary, {'material': 'MaterialClothes', 'materialScope': 'visible'})
+        bindings = [['assets/mesh/cloth.mesh', 'Cloth', 'assets/materials/shadow.mat', 'Shadow']]
+        imported = {'eiem_material_bindings_scope': 'shadows', 'eiem_material_bindings_json': json.dumps(bindings)}
+        shadow = {'material': 'MaterialClothes'}
+        exporter.apply_part_material_scope(shadow, imported, 'shadows')
+        self.assertEqual(shadow['materialBindings'], bindings)
+        whole = {'material': 'MaterialClothes'}
+        exporter.apply_part_material_scope(whole, imported, 'all')
+        self.assertNotIn('materialBindings', whole)
 
     def test_imported_part_identity_survives_rename_and_extra_slots(self):
         self.assertEqual(exporter.mesh_part_id('Renamed', 0, 1, 'PartOriginal'), 'MeshOriginal')
@@ -236,6 +405,8 @@ class NativeExportCoreTests(unittest.TestCase):
         self.assertEqual(result['textureEdits'], [])
 
     def setUp(self):
+        exporter._TEXTURE_PAYLOAD_CACHE.clear()
+        self.addCleanup(exporter._TEXTURE_PAYLOAD_CACHE.clear)
         def compress(pixels, width, height, mipmaps, source_format, color_space, texconv, flip_y=False):
             target = exporter.texture_compression.target_format(source_format, color_space,
                                                                  width=width, height=height)
@@ -855,6 +1026,17 @@ class NativeExportCoreTests(unittest.TestCase):
         self.assertEqual(exporter.mesh_part_id('MeshCloth.001', 1, 2),
                          'MeshCloth.001_mat1')
 
+    def test_long_mesh_names_use_short_parts_without_renaming_published_parts(self):
+        name = 'MeshS_actor_endminf_cloth_01_lod0_1.008'
+        first = exporter.mesh_part_id(name, 0, 3)
+        self.assertTrue(first.startswith('Meshcloth_01_1.008_'))
+        self.assertLess(len(first), len(name))
+        self.assertEqual(exporter.mesh_part_id(name, 0, 1), first)
+        self.assertEqual(exporter.mesh_part_id(name, 2, 3), first + '_mat2')
+        old = name + '_mat0'
+        self.assertEqual(exporter.mesh_part_id(name, 0, 3, previous_parts={'Part' + old[4:]}), old)
+        self.assertEqual(exporter.mesh_part_id(name, 0, 3, previous_parts={'Part' + name[4:]}), name)
+
     def test_empty_point_attribute_returns_an_empty_stream(self):
         function = addon_function('get_point_attribute', {})
 
@@ -1237,21 +1419,23 @@ class NativeExportCoreTests(unittest.TestCase):
 
     def test_disk_texture_cache_checks_bytes_even_when_size_and_timestamp_match(self):
         from PIL import Image
-        exporter._NATIVE_IMAGE_CACHE.clear()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'pixels.bmp'
             Image.new('RGBA', (2, 2), (255, 0, 0, 255)).save(path)
             stamp, size = path.stat().st_mtime_ns, path.stat().st_size
-            with exporter.texture_bitmap(path, True) as first:
-                self.assertEqual(first.getpixel((0, 0)), (255, 0, 0, 255))
-            Image.new('RGBA', (2, 2), (0, 255, 0, 255)).save(path)
-            os.utime(path, ns=(stamp, stamp))
-            self.assertEqual(path.stat().st_size, size)
-            with exporter.texture_bitmap(path, True) as changed:
-                self.assertEqual(changed.getpixel((0, 0)), (0, 255, 0, 255))
-            # A dirty/packed image's temporary export is always read again.
-            with exporter.texture_bitmap(path, False) as uncached:
-                self.assertEqual(uncached.tobytes(), changed.tobytes())
+            image = Material('Fixture', {})
+            with patch.object(exporter.shared_resources, 'native_tool_file', return_value=Path('texconv.exe')), \
+                    patch.object(exporter, '_compress_texture_blocks',
+                                 side_effect=lambda pixels, *args: dict(pixels=pixels)) as compress:
+                args = (None, image, path, folder, 'Texture', 'RGBA32', 1)
+                first = exporter._encoded_texture_payload(*args)
+                self.assertIs(first, exporter._encoded_texture_payload(*args))
+                Image.new('RGBA', (2, 2), (0, 255, 0, 255)).save(path)
+                os.utime(path, ns=(stamp, stamp))
+                self.assertEqual(path.stat().st_size, size)
+                changed = exporter._encoded_texture_payload(*args)
+                self.assertNotEqual(first['pixels'], changed['pixels'])
+                self.assertEqual(compress.call_count, 2)
 
     def test_texture_compression_cache_key_tracks_pixels_and_settings(self):
         base = exporter._texture_compression_cache_key(
@@ -1279,6 +1463,29 @@ class NativeExportCoreTests(unittest.TestCase):
         path.write_bytes(exporter._NATIVE_TEXTURE_COMPRESSION_CACHE_MAGIC + b'X' * 32 + payload)
         self.assertIsNone(exporter._read_texture_compression_cache(key, len(payload)))
         self.assertFalse(path.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows redirected texture cache')
+    def test_texture_compression_cache_creates_missing_junction_target(self):
+        self.texture_cache_root.stop()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            metadata = root / 'metadata'
+            metadata.mkdir()
+            target = root / 'removed-workspace' / 'texture-cache'
+            target.mkdir(parents=True)
+            link = metadata / 'texture-cache'
+            result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(target)],
+                                    capture_output=True, text=True)
+            if result.returncode:
+                self.skipTest('Junction creation unavailable: ' + result.stderr)
+            target.rmdir()
+            try:
+                with patch.object(exporter.shared_resources, 'metadata_root', return_value=metadata):
+                    exporter._write_texture_compression_cache('test-key', b'blocks')
+                    self.assertEqual(exporter._read_texture_compression_cache('test-key', 6), b'blocks')
+                    self.assertTrue((target / 'bcn-v1' / 'test-key.bcncache').is_file())
+            finally:
+                link.rmdir()
 
     def test_texture_compression_cache_prunes_oldest_entries_to_limit(self):
         root = Path(self.texture_cache_directory.name)
@@ -1700,8 +1907,9 @@ class NativeExportCoreTests(unittest.TestCase):
                                   view_layer=SimpleNamespace(update=lambda: calls.append('update')))
         namespace = dict(bpy=SimpleNamespace(context=context), sys=sys,
                          __name__=__name__, _EXPORT_IN_PROGRESS=False, _EXPORT_SKELETON_TOKENS=None,
-                         effect_editor=SimpleNamespace(export_roots=lambda roots: []),
-                         shortcut_ui=SimpleNamespace(select_groups=lambda *args: [],
+                         effect_editor=SimpleNamespace(export_roots=lambda roots: [],
+                                                       export_selections=lambda roots: []),
+                         shortcut_ui=SimpleNamespace(select_groups=lambda *args, **kwargs: [],
                                                      referenced_effects=lambda *args: []))
 
         def fail(*args, **kwargs):
@@ -1710,6 +1918,7 @@ class NativeExportCoreTests(unittest.TestCase):
             raise ValueError('bad author')
 
         namespace['native_export'] = SimpleNamespace(export_native_package=fail)
+        addon_function('export_control_dependencies', namespace)
         export_package = addon_function('export_package', namespace)
         with self.assertRaisesRegex(ValueError, 'bad author'):
             export_package('output', [object()], [], [])
@@ -1725,6 +1934,31 @@ class NativeExportCoreTests(unittest.TestCase):
             rig = {'eiem_author_package': str(package)}
             group = SimpleNamespace(eiem_physics=SimpleNamespace(rig=rig))
             self.assertEqual(exporter.baseline_for([], '', [group]), package.resolve())
+
+    def test_partial_update_applies_merged_control_deletions_and_numbered_edits(self):
+        from tools.nativepack import author_format3
+
+        original = (
+            '[Mod]\nformat=3\nid=example\ncontrols=ini\nscript_version=2\n\n'
+            '[RuleShortcut1]\non=key.press(F6)\ndo=$mode = 1\n\n'
+            '[RuleDeleted]\non=key.press(F7)\ndo=$mode = 0\n'
+        )
+        candidate = (
+            '[Mod]\nformat=3\nid=example\ncontrols=ini\nscript_version=2\n\n'
+            '[RuleShortcut1]\non=key.press(F8)\ndo=$mode = 1\n'
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / 'published'
+            staging = Path(folder) / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            (destination / 'mod.ini').write_text(original, encoding='utf-8')
+            (staging / 'mod.ini').write_text(candidate, encoding='utf-8')
+            exporter.export_update.merge(staging.resolve(), destination.resolve(), original,
+                                         author_format3, exporter, preserve_controls=False)
+            merged = (staging / 'mod.ini').read_text(encoding='utf-8')
+            self.assertIn('on=key.press(F8)', merged)
+            self.assertNotIn('[RuleDeleted]', merged)
 
 if __name__ == '__main__':
     unittest.main()

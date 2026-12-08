@@ -199,7 +199,7 @@ def externalize(edit, payload):
             lines.extend(k + '=' + v for k, v in sorted(values.items()))
             # Import data is author metadata only; runtime reads the sparse edits.
             if imported:
-                lines.append(';EFF_MATERIAL_IMPORT=' + document.dumps(imported))
+                lines.append(format_io.material_import_line(document.dumps(imported)))
             resources['materials'][rid] = dict(id=rid, label=current['m_Name'],
                 sourcePath=source['path'], sourceAsset=source['asset'],
                 sourcePrefab=imported.get('sourcePrefab', ''),
@@ -377,37 +377,70 @@ def merge_resource_sets(effects, existing=None, occupied=()):
     return merged
 
 
+def encode_author_snapshots(effects, identifier):
+    """Archive the full editable root once, even when runtime builds split it."""
+    groups, baselines, files = {}, {}, {}
+    for row in effects:
+        identity = row.get('authorMounts', {}).get('root', row['id'])
+        groups.setdefault(identity, []).append(row)
+    for identity, group in groups.items():
+        primary = next(row for row in group if row['id'] == identity)
+        edit = dict(primary['_authorEdit'])
+        source = edit['source']
+        if source not in baselines:
+            baselines[source] = document.load_source(source)
+        attachment = {key: value for key, value in primary.items()
+                      if not key.startswith('_') and key not in ('build', 'bones', 'lodTargets')}
+        mounts = [dict(id=row['id'], authorMounts=row['authorMounts'])
+                  for row in group if row is not primary]
+        for index, row in enumerate([primary, *(row for row in group if row is not primary)]):
+            row['_authorMount'] = index
+        data = format_io.encode_format3_effect_author(source, baselines[source], attachment, edit,
+                                                      compact=True, mounts=mounts)
+        files[identifier(identity) + '.effeffect'] = data
+    return files
+
+
 def finalize_author_resources(root, effects, written):
     """Record public file provenance in the private editable author snapshot."""
     locations = written.get('_resourceLocations', {})
     parser = written['_ini']
-    authored = [s for s in parser.sections() if parser[s].get('type') == 'effect-author']
+    group_bindings = {}
     for effect in effects:
-        bindings = effect.get('_authorResourceBindings')
-        if not bindings:
+        identity = effect.get('authorMounts', {}).get('root', effect['id'])
+        bindings = group_bindings.setdefault(identity, {})
+        for row in effect.get('_authorResourceBindings', ()):
+            previous = bindings.setdefault(row['identity'], row)
+            document.require(previous == row, '同一特效的发射器引用了不同的共享资源：' + row['identity'])
+    pending = {identity for identity, bindings in group_bindings.items() if bindings}
+    if not pending:
+        return
+    authored = {}
+    for section in parser.sections():
+        if parser[section].get('type') != 'effect-author':
             continue
-        matched = False
-        for section in authored:
-            relative = parser[section]['path']
-            path = document.safe_path(root, relative)
-            saved = format_io.read_format3_effect_author_resource(path)
-            if str(saved['attachment'].get('id')) != str(effect['id']):
-                continue
-            rows = []
-            for row in bindings:
-                document.require(row['resource'] in locations, '作者资源缺少发布路径：' + row['resource'])
-                published = locations[row['resource']]
-                rows.append(dict(identity=row['identity'], type=row['type'],
-                                 resource=published['id'], path=published['path']))
-            saved.setdefault('edit', {})['resourceBindings'] = rows
-            data = format_io.encode_format3_effect_snapshot(saved['_source_archive'], saved['workspace'],
-                                                            saved['attachment'], saved['edit'])
-            if __package__:from .nativepack.author_format3 import encode_effect_author_resource
-            else:from nativepack.author_format3 import encode_effect_author_resource
-            path.write_bytes(encode_effect_author_resource(section, relative, data))
-            matched = True
-            break
-        document.require(matched, '发布后缺少可更新的特效作者资源：' + effect['id'])
+        relative = parser[section]['path']
+        path = document.safe_path(root, relative)
+        saved = format_io.read_format3_effect_author_resource(path)
+        identity = saved['attachment'].get('id')
+        if identity in pending:
+            authored[identity] = (section, relative, path, saved)
+    for identity in pending:
+        document.require(identity in authored, '发布后缺少可更新的特效作者资源：' + identity)
+        section, relative, path, saved = authored[identity]
+        rows = []
+        for row in group_bindings[identity].values():
+            document.require(row['resource'] in locations, '作者资源缺少发布路径：' + row['resource'])
+            published = locations[row['resource']]
+            rows.append(dict(identity=row['identity'], type=row['type'],
+                             resource=published['id'], path=published['path']))
+        saved.setdefault('edit', {})['resourceBindings'] = rows
+        data = format_io.encode_format3_effect_snapshot(saved['_source_archive'], saved.get('workspace'),
+                                                        saved['attachment'], saved['edit'],
+                                                        mounts=saved.get('mounts', ()))
+        if __package__:from .nativepack.author_format3 import encode_effect_author_resource
+        else:from nativepack.author_format3 import encode_effect_author_resource
+        path.write_bytes(encode_effect_author_resource(section, relative, data))
 
 
 def overlay_resources(state, root, parser):

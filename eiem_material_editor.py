@@ -47,6 +47,8 @@ RENDER_NAMES = {'_Cull', '_ZTest', '_ZWrite', '_SrcBlend', '_DstBlend', '_AlphaS
                 '_characterRenderQueue', '_TransparentSortPriority', '_TransparentDepthWrite'}
 _SLOT_ITEMS = {}  # Blender retains callback enum strings; keep their owners alive.
 _PENDING_MATERIALS = {}
+_ROW_ORDER_KEY = 'eiem_editor_rows_last'
+_RAW_SEARCH_PAGE_SIZE = 24
 _PARAMETER_PREFIXES = ('eiem_float.', 'eiem_int.', 'eiem_value4.', 'eiem_color.',
                        'eiem_keyword.', 'eiem_tag.')
 _TEXTURE_PREFIXES = ('eiem_texture.', 'eiem_texture_scale.', 'eiem_texture_offset.')
@@ -620,14 +622,52 @@ def _schema(material):
     return _material_structure(material)[:2]
 
 
+def _row_order(material):
+    # When another panel first creates its saved settings, Blender appends
+    # them after existing data. Include those groups so the next redraw can
+    # schedule another repair, even if the EFF schema itself is unchanged.
+    siblings = [prop.identifier for prop in material.bl_rna.properties
+                if prop.is_runtime and prop.type in ('POINTER', 'COLLECTION')
+                and prop.identifier != 'eiem_editor_values'
+                and material.is_property_set(prop.identifier)]
+    return '|'.join(sorted(siblings))
+
+
 def _prepare_material(material):
     # RNA collections cannot be created or changed from Panel.draw. Prepare
     # all controls outside drawing, including currently collapsed sections.
-    for collection in (material.eiem_editor_values, material.eiem_editor_groups, material.eiem_editor_features):
+    for collection in (material.eiem_editor_groups, material.eiem_editor_features):
         for index in range(len(collection) - 1, -1, -1):
             if not collection[index].name:
                 collection.remove(index)
     keys, groups = _schema(material)
+    items = {item['key']: item for item in features.features(material)}
+    for name in items:
+        if material.eiem_editor_features.get(name) is None:
+            state = material.eiem_editor_features.add()
+            state.name = state.key = name
+    for group in sorted(groups):
+        if material.eiem_editor_groups.get(group) is None:
+            state = material.eiem_editor_groups.add()
+            state.name = group
+            item = items.get(group)
+            state.expanded = features.active(material, item) if item else group in ('surface', 'alpha', 'emission', 'normal')
+
+    order = _row_order(material)
+    if material.is_editable and material.get(_ROW_ORDER_KEY) != order:
+        # Blender walks the stored RNA groups in insertion order, so changing
+        # registration order alone cannot repair a saved material. Move the
+        # large collection after other groups without changing any row index
+        # used by an Action, driver, or saved animation source path.
+        saved_rows = [dict(row.items()) for row in material.eiem_editor_values]
+        if saved_rows:
+            material.property_unset('eiem_editor_values')
+            for values in saved_rows:
+                row = material.eiem_editor_values.add()
+                for name, value in values.items():
+                    row[name] = value
+        material[_ROW_ORDER_KEY] = order
+
     rows = {row.name: row for row in material.eiem_editor_values}
     for key in keys:
         row = rows.get(key)
@@ -636,16 +676,6 @@ def _prepare_material(material):
             row.name = key
         if row.key != key:
             row.key = key
-    for item in features.features(material):
-        if material.eiem_editor_features.get(item['key']) is None:
-            state = material.eiem_editor_features.add()
-            state.name = state.key = item['key']
-    for group in groups:
-        if material.eiem_editor_groups.get(group) is None:
-            state = material.eiem_editor_groups.add()
-            state.name = group
-            item = features.get_feature(material, group)
-            state.expanded = features.active(material, item) if item else group in ('surface', 'alpha', 'emission', 'normal')
 
 
 def _prepare_pending():
@@ -668,7 +698,8 @@ def _controls_ready(material):
     rows = {row.name: row.key for row in material.eiem_editor_values}
     group_names = {row.name for row in material.eiem_editor_groups}
     feature_names = {row.name for row in material.eiem_editor_features}
-    if (all(rows.get(key) == key for key in keys)
+    if ((not material.is_editable or material.get(_ROW_ORDER_KEY) == _row_order(material))
+            and all(rows.get(key) == key for key in keys)
             and groups.issubset(group_names)
             and all(item['key'] in feature_names for item in items)):
         return True
@@ -695,8 +726,8 @@ def _draw_uv_pair(layout, row, field, label, first=0):
     return value
 
 
-def draw_value(layout, material, key, simple=False):
-    row = material.eiem_editor_values.get(key)
+def draw_value(layout, material, key, simple=False, *, rows=None):
+    row = material.eiem_editor_values.get(key) if rows is None else rows[key]
     kind = property_kind(key, material.get(key, '-1' if key == 'eiem_render_queue' else ''))
     field = {'BOOL':'boolean','INT':'integer','FLOAT':'scalar','VECTOR2':'vector2',
              'VECTOR4':'vector4','COLOR':'color','TEXT':'text'}[kind]
@@ -719,7 +750,7 @@ def draw_value(layout, material, key, simple=False):
     else:
         value = _value_layout(layout, label)
         value.prop(row, field, text='')
-    if _parameter_kind(material, key) in _PARAMETER_CHANNELS:
+    if kind in _PARAMETER_CHANNELS and key.startswith(('eiem_float.', 'eiem_color.', 'eiem_value4.')):
         active = any(item.key == key for item in material.eiem_material_parameters)
         op = value.operator('eiem.material_parameter', text='', icon='DECORATE_KEYFRAME' if active else 'DRIVER', depress=active)
         op.material_name, op.key = material.name, key
@@ -814,7 +845,9 @@ def _draw_raw(layout, material):
     query = material.eiem_editor_search.lower().strip()
     texture_box = layout.box()
     texture_box.label(text='贴图')
-    for name in texture_slots(material):
+    slots = texture_slots(material)
+    rows = {row.name: row for row in material.eiem_editor_values}
+    for name in slots:
         key = 'eiem_texture.' + name
         # All assigned source/author textures remain visible even with the
         # corresponding feature off. Only never-assigned slots are compact.
@@ -823,7 +856,7 @@ def _draw_raw(layout, material):
         if query and query not in name.lower():
             continue
         line = _value_layout(texture_box, name)
-        line.prop(material.eiem_editor_values.get(key), 'text', text='')
+        line.prop(rows[key], 'text', text='')
         op = line.operator('eiem.material_texture_file', text='', icon='FILE_FOLDER'); op.slot = name; op.material_name = material.name
     texture_box.operator('eiem.material_texture_add', icon='ADD').material_name = material.name
     groups = {group:[] for group,_ in GROUPS}
@@ -831,6 +864,24 @@ def _draw_raw(layout, material):
         if key.startswith(_PARAMETER_PREFIXES):
             if not query or query in key.lower():
                 groups[group_for(key)].append(key)
+    if query:
+        total = sum(map(len, groups.values()))
+        last = max(0, (total - 1) // _RAW_SEARCH_PAGE_SIZE)
+        page = min(material.eiem_editor_search_page, last)
+        if last:
+            nav = layout.row(align=True)
+            nav.label(text=f'参数结果 {total} 项 · {page + 1}/{last + 1} 页')
+            for step, icon in ((-1, 'TRIA_LEFT'), (1, 'TRIA_RIGHT')):
+                button = nav.row(align=True)
+                button.enabled = 0 <= page + step <= last
+                op = button.operator('eiem.material_search_page', text='', icon=icon)
+                op.material_name, op.page = material.name, max(0, page + step)
+        start = page * _RAW_SEARCH_PAGE_SIZE
+        stop = start + _RAW_SEARCH_PAGE_SIZE
+        offset = 0
+        for group, keys in groups.items():
+            groups[group] = keys[max(0, start - offset):max(0, stop - offset)]
+            offset += len(keys)
     for group, label in GROUPS:
         keys = groups[group]
         if not keys:
@@ -842,7 +893,7 @@ def _draw_raw(layout, material):
         masters = {'eiem_' + k for k in MASTERS.get(group, ())}
         switches = [k for k in keys if k in masters]
         for key in switches:
-            draw_value(box, material, key)
+            draw_value(box, material, key, rows=rows)
         if not (state.expanded or query):
             continue
         active = feature_active(material, group) if not material.eiem_editor_advanced else True
@@ -851,9 +902,9 @@ def _draw_raw(layout, material):
             continue
         for key in keys:
             if key not in switches:
-                draw_value(box, material, key)
+                draw_value(box, material, key, rows=rows)
     _draw_texture_transforms_section(layout, material, (
-        name for name in texture_slots(material) if str(material.get('eiem_texture.' + name, '')).strip()
+        name for name in slots if str(material.get('eiem_texture.' + name, '')).strip()
     ))
 
 
@@ -1045,14 +1096,34 @@ def draw(layout, material):
         feature_slots = {slot for item in items for slot in item['slots']}
         _draw_texture_transforms_section(layout, material, (slot for slot in slots if slot not in feature_slots))
     _draw_info(layout, material)
-    if getattr(material,'eff_effect_author',None):
+    if material.is_property_set('eff_effect_author') and material.eff_effect_author:
         from . import eiem_effect_material
         eiem_effect_material.draw_sources(layout,material)
 
 
+class EFF_OT_material_search_page(bpy.types.Operator):
+    bl_idname = 'eiem.material_search_page'
+    bl_label = '切换材质搜索结果页'
+    bl_options = {'INTERNAL'}
+    material_name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    page: IntProperty(min=0, options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        material = context_material(context, self.material_name)
+        if material is None or not material.is_editable:
+            return {'CANCELLED'}
+        material.eiem_editor_search_page = self.page
+        return {'FINISHED'}
+
+
+def _reset_search_page(material, _context):
+    material.property_unset('eiem_editor_search_page')
+
+
 CLASSES = (EFF_PG_material_value, EFF_PG_material_feature, EFF_PG_material_group,
            EFF_PG_material_parameter, EFF_OT_material_parameter, EFF_PT_material_parameters,
-           EFF_OT_material_texture_add, EFF_OT_material_texture_file)
+           EFF_OT_material_texture_add, EFF_OT_material_texture_file,
+           EFF_OT_material_search_page)
 
 
 def register():
@@ -1069,7 +1140,8 @@ def register():
     bpy.types.Material.eiem_editor_advanced = BoolProperty(
         options=set(),
         description='查看全部原始字段；颜色在此以 RGBA 数值编辑，可保留 HDR 值')
-    bpy.types.Material.eiem_editor_search = StringProperty()
+    bpy.types.Material.eiem_editor_search = StringProperty(update=_reset_search_page)
+    bpy.types.Material.eiem_editor_search_page = IntProperty(min=0, options={'HIDDEN', 'SKIP_SAVE'})
     bpy.types.Material.eiem_editor_uv_expanded = BoolProperty(options=set())
     bpy.types.Material.eiem_editor_info_expanded = BoolProperty(options=set())
     bpy.types.Material.eiem_blend_brightness = FloatProperty(
@@ -1088,7 +1160,7 @@ def unregister():
     _PENDING_MATERIALS.clear()
     _structure.cache_clear()
     for name in ('eiem_blend_brightness','eiem_editor_advanced','eiem_editor_surface','eiem_editor_vfx_surface','eiem_editor_features',
-                 'eiem_editor_info_expanded','eiem_editor_uv_expanded','eiem_editor_search',
+                 'eiem_editor_info_expanded','eiem_editor_uv_expanded','eiem_editor_search','eiem_editor_search_page',
                  'eiem_editor_groups','eiem_editor_values','eiem_material_parameters'):
         delattr(bpy.types.Material,name)
     for cls in reversed(CLASSES):

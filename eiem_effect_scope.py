@@ -3,15 +3,17 @@ import copy
 
 if __package__:
     from . import eiem_effect_document as document
+    from . import eiem_effect_resources as resources
 else:
     import eiem_effect_document as document
+    import eiem_effect_resources as resources
 
 
-def resolve(edit, selected):
+def resolve(edit, selected, *, children=True):
     nodes = {n['identity']: n for n in edit.state['catalog']['hierarchy']}
     by_transform = {n['transform']: n['identity'] for n in nodes.values()}
-    owners = {i: n['identity'] for n in nodes.values()
-              for i in [n['identity'], *n.get('components', [])]}
+    owners = {i: n['identity'] for n in nodes.values() for i in n.get('components', [])
+              if edit.objects[i]['classId'] == 198}
     active, pending = set(), list(selected)
     while pending:
         identity = pending.pop()
@@ -20,26 +22,14 @@ def resolve(edit, selected):
             continue
         active.add(identity)
         node = nodes[identity]
-        pending.extend(by_transform[c] for c in node.get('children', []) if c in by_transform)
+        if children:
+            pending.extend(by_transform[c] for c in node.get('children', []) if c in by_transform)
         # Sub-emitter and other scene-component PPtrs are dependencies of the
         # selected visual behaviour, even when the target is a sibling node.
         for component in node.get('components', []):
-            spec = edit.objects[component]
-            for ref in spec.get('references', []):
-                try:
-                    ptr = document._json_path(edit.value(component), ref['field'])
-                except (KeyError, IndexError, TypeError):
-                    continue
-                if not isinstance(ptr, dict) or not ptr.get('m_PathID'):
-                    continue
-                cab = spec['native']['cab'] if ptr.get('m_FileID') == 0 else (
-                    ref.get('cab') if ptr.get('m_FileID') == ref.get('fileId') else None)
-                target = (str(cab).casefold() + ':' + str(ptr['m_PathID'])) if cab else None
-                target_id = next((k for k in owners if k.casefold() == target), None)
-                owner = owners.get(target_id)
-                # Transform parents provide placement, not sibling effects.
-                if owner and edit.objects[component]['classId'] == 198 and edit.objects[target_id]['classId'] == 198:
-                    pending.append(owner)
+            if component in owners:
+                pending.extend(owners[target] for _, _, target, _ in resources.references(edit, component)
+                               if target in owners)
     return tuple(sorted(active))
 
 
@@ -63,16 +53,12 @@ def scene_ids(edit, scope):
             if n['identity'] in selected or edit.objects[i]['classId'] not in (198, 199)}
 
 
-def payload(edit, value, selected):
+def payload(edit, value, selected, *, resolved=False):
     if selected is None:
         return value
     value = copy.deepcopy(value)
-    scope = resolve(edit, selected)
+    scope = sorted(selected) if resolved else resolve(edit, selected)
     value['emitterScope'] = list(scope)
-    if __package__:
-        from . import eiem_effect_resources as resources
-    else:
-        import eiem_effect_resources as resources
     keep = scene_ids(edit, scope)
     value = resources.prune(edit, value, keep)
     # Preserve exactly the same scope in the editable author package. Leaving

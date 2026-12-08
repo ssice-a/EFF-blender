@@ -36,6 +36,8 @@ builtin_payload = json.loads(builtin.payload)
 assert builtin_payload["scope"] == "PRESET"
 assert not any("colliderCollisionConstraint" in item["path"] or
                "selfCollisionConstraint" in item["path"] for item in builtin_payload["fields"])
+assert not any(item["path"] == "serializeData.rootRotation"
+               for item in builtin_payload["fields"]), "Ribbon preset rotates the fixed parent"
 
 # Reading every available typed control does not rewrite serialized values.
 before = native.current_record(first)
@@ -170,6 +172,22 @@ preset_path = output / "chen-ribbon-test.json"
 output.mkdir(parents=True, exist_ok=True)
 document = editor.make_preset_document(first, "文件飘带预设")
 assert editor.validate_preset_document(document)[0] == "文件飘带预设"
+assert not any(item["path"] == "serializeData.rootRotation"
+               for item in document["payload"]["fields"])
+root_rotation_before = editor.read_number(second, "rootRotation")
+second.eiem_physics_editor_values.p_rootRotation = .25
+# Presets already saved in projects/files may still contain the old field.
+# Applying them must retain each destination's fixed-root rotation setting.
+legacy_preset = copy.deepcopy(document)
+legacy_preset["payload"]["fields"].append(
+    {"path": "serializeData.rootRotation", "floating": True, "value": .5})
+_, legacy_payload = editor.validate_preset_document(legacy_preset)
+editor.paste_to_targets([second], legacy_payload)
+assert abs(editor.read_number(second, "rootRotation") - .25) < 1e-6
+# Explicit full copies continue to include this author-controlled setting.
+editor.paste_to_targets([second], editor.capture_parameters(first))
+assert editor.read_number(second, "rootRotation") == editor.read_number(first, "rootRotation")
+second.eiem_physics_editor_values.p_rootRotation = root_rotation_before
 assert bpy.ops.eiem.physics_preset_export(filepath=str(preset_path), target=first.name) == {"FINISHED"}
 disk_document = json.loads(preset_path.read_text(encoding="utf-8"))
 assert disk_document["payload"] == document["payload"]

@@ -60,7 +60,7 @@ try:
 
     restore = [
         instrument(native_export, "texture_bitmap", "decode", lambda args, kwargs, result: dict(
-            path=str(args[0]), cached=bool(args[1]) if len(args) > 1 else False,
+            path=str(args[0]) if isinstance(args[0], (str, Path)) else '<captured image bytes>',
             dimensions=list(result.size) if result is not None else None)),
         instrument(native_export.texture_compression, "rgba_pixels_top_down", "pixel-readback",
                    lambda args, kwargs, result: dict(

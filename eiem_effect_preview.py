@@ -614,22 +614,33 @@ def mount_rig(owner):
     return matches[0] if len(matches)==1 else None
 
 
-def mount_matrix(root, _base=False):
+def mount_bone(root, node=None):
+    """An emitter override also moves its native child nodes."""
+    if root.eff_effect.usage == 'MESH_ATTACHMENT':
+        while node and node != root:
+            if node.eff_effect.emitter_bone:
+                return node.eff_effect.emitter_bone
+            node = node.parent
+    return root.eff_effect.bone
+
+
+def mount_matrix(root, _base=False, *, bone_name=None):
     """The same bone-local offset exported by attachment(), without reparenting.
 
     Blender edit bones drop native axis scale. Reconstruct the preserved rest
     hierarchy and apply the pose delta rather than using the display bone alone.
     """
     cfg=root.eff_effect;owner=cfg.owner
+    bone_name=cfg.bone if bone_name is None else bone_name
     if cfg.mount and not _base:
         from . import eiem_effect_mounts
         local=Matrix.Identity(4)
         for item in eiem_effect_mounts.chain(root):local=local@item.matrix_local
-        return mount_matrix(root,True)@root.matrix_local.inverted()@local@root.matrix_local
-    if owner and not cfg.bone:return owner.matrix_world@root.matrix_local
+        return mount_matrix(root,True,bone_name=bone_name)@root.matrix_local.inverted()@local@root.matrix_local
+    if owner and not bone_name:return owner.matrix_world@root.matrix_local
     rig=mount_rig(owner)
-    if not rig or cfg.bone not in rig.data.bones:return root.matrix_world.copy()
-    bone=rig.data.bones[cfg.bone];chain=[];parent=bone
+    if not rig or bone_name not in rig.data.bones:return root.matrix_world.copy()
+    bone=rig.data.bones[bone_name];chain=[];parent=bone
     while parent:chain.append(parent);parent=parent.parent
     native=Matrix.Identity(4);basis=BASIS.to_4x4()
     for item in reversed(chain):
@@ -637,13 +648,13 @@ def mount_matrix(root, _base=False):
         if p is None or q is None or s is None:
             native=None;break
         native=native@Matrix.LocRotScale(Vector(p),Quaternion((q[3],q[0],q[1],q[2])),Vector(s))
-    pose=rig.pose.bones[cfg.bone]
+    pose=rig.pose.bones[bone_name]
     rest=basis@native@basis.inverted() if native is not None else bone.matrix_local
     return rig.matrix_world@pose.matrix@bone.matrix_local.inverted()@rest@root.matrix_local
 
 
 def emitter_matrix(root,node):
-    return mount_matrix(root)@root.matrix_world.inverted()@node.matrix_world
+    return mount_matrix(root,bone_name=mount_bone(root,node))@root.matrix_world.inverted()@node.matrix_world
 
 
 def automatic_emission(edit,node):
@@ -852,6 +863,10 @@ def _track_assets(root):
     def track(item):
         if item is None:return
         pointer=item.as_pointer();current.add(pointer);_asset_revisions.setdefault(pointer,0)
+    for item in (root.eff_effect.owner, mount_rig(root.eff_effect.owner), root.eff_effect.mount):
+        while item and item.as_pointer() not in current:
+            track(item)
+            item=item.parent
     for obj in [root]+list(root.children_recursive):
         if obj.get('eff_preview'):continue
         track(obj)
@@ -910,9 +925,14 @@ def author_signature(root):
         mesh_signature=(custom_signature,source_mesh_signature)
         signature[obj.as_pointer()]=(tuple(obj.matrix_world[i][j] for i in range(4) for j in range(4)),tuple((k,tuple(obj[k]) if k.startswith('fxv_') else obj[k]) for k in obj.keys() if k.startswith(('fx_','fxv_','fxu_'))),mesh_signature,
             tuple((s.name,s.image.as_pointer() if s.image else 0,_asset_revisions.get(s.image.as_pointer(),0) if s.image else 0,s.linear,s.mipmaps,s.wrap,s.filter) for s in obj.eff_effect_textures),gradient_editor.signature(obj))
+    overrides=tuple((obj.as_pointer(), obj.eff_effect.emitter_bone) for obj in root.children_recursive
+                    if obj.get('eff_effect_node') and obj.eff_effect.emitter_bone)
+    mounts=tuple((bone, tuple(v for row in mount_matrix(root,bone_name=bone) for v in row))
+                 for bone in sorted({bone for _,bone in overrides}))
     signature['config']=(root.eff_effect.preview,root.eff_effect.show_shape,root['eff_effect_document'],
         root.eff_effect.owner.as_pointer() if root.eff_effect.owner else 0,root.eff_effect.bone,tuple(v for row in mount_matrix(root) for v in row),
-        root.eff_effect.source_animation,root.eff_effect.preview_clip,root.eff_effect.clip_loop,root.eff_effect.vat_preview,root.eff_effect.preview_particles,root.eff_effect.trail_preview)
+        root.eff_effect.source_animation,root.eff_effect.preview_clip,root.eff_effect.clip_loop,root.eff_effect.vat_preview,root.eff_effect.preview_particles,root.eff_effect.trail_preview,
+        overrides,mounts)
     signature['materials']=tuple(material_bridge.signature(o) for o in root.children_recursive if o.get('eff_effect_resource'))
     return signature
 

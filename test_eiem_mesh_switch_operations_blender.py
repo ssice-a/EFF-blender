@@ -162,7 +162,7 @@ restored_effect.eff_effect.compiler = str(compiler)
 roundtrip = output.with_name(output.name + '-roundtrip')
 addon.export_package(roundtrip, [restored], effect_roots=[restored_effect], source_baseline=str(mesh_source))
 result = (roundtrip / 'mod.ini').read_text(encoding='utf-8')
-assert 'script_version=1' in result
+assert 'script_version=2' in result
 sections = addon.native_export._ini_sections(result)
 for name, text in addon.native_export._ini_sections(source).items():
     assert sections[name].strip() == text.strip(), name

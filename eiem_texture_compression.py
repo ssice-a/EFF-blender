@@ -175,7 +175,7 @@ def compress_rgba(pixels, width, height, mipmaps, source_format, color_space,
     with tempfile.TemporaryDirectory(prefix='eff-texture-bcn-') as temporary:
         root = Path(temporary)
         source = root / 'source.png'
-        image.save(source, format='PNG', optimize=False)
+        image.save(source, format='PNG', optimize=False, compress_level=0)
         options = ['-if', 'BOX']
         if target['name'] == 'BC7':
             options.extend(('-bc', 'q'))

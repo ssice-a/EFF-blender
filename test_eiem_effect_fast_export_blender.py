@@ -11,7 +11,6 @@ import time
 
 addon_path, scene, output = map(Path, sys.argv[sys.argv.index('--') + 1:])
 sys.path.insert(0, str(addon_path.resolve().parent))
-from nativepack import ini_reader
 addon = importlib.import_module(addon_path.name)
 addon.register()
 fx = addon.eiem_blender_addon.effect_editor
@@ -36,19 +35,22 @@ def hashes():
     return {p.relative_to(destination).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in destination.rglob('*') if p.is_file()}
 report = []
-def export(label, expected_starts):
+def export(label, expected_starts, *, update=False):
     began = time.perf_counter()
     bpy.context.scene.eiem_export_mod_name=destination.name
-    result = bpy.ops.eiem.export_package('EXEC_DEFAULT', directory=str(destination.parent),filepath=str(destination))
+    result = (bpy.ops.eiem.export_update('EXEC_DEFAULT') if update else
+              bpy.ops.eiem.export_package('EXEC_DEFAULT', directory=str(destination.parent), filepath=str(destination)))
     assert result == {'FINISHED'}, result
     assert len(starts) == expected_starts, (label, len(starts), expected_starts)
-    package = ini_reader.read_package(destination)
-    assert len(package['effects']) == 1 and not package['parts']
+    modules['author_format3'].read_format3_directory(destination)
+    ini = addon.eiem_blender_addon.native_export.read_export_ini((destination/'mod.ini').read_text(encoding='utf-8'))
+    assert len([s for s in ini.sections() if s.startswith(('AttachEffect', 'ReplaceEffect'))]) == 1
+    assert not any(s.startswith('Part') for s in ini.sections())
     report.append(dict(case=label, seconds=time.perf_counter()-began, builds=len(starts)))
     return hashes()
 first = export('first', 1)
 (destination/'state.ini').write_text('user-state=preserve', encoding='utf-8')
-second = export('unchanged', 1)
+second = export('unchanged', 1, update=True)
 assert all(second[k] == v for k, v in first.items())
 assert (destination/'state.ini').read_text('utf-8') == 'user-state=preserve'
 emitter = next(o for o in root.children_recursive
@@ -57,10 +59,10 @@ emitter = next(o for o in root.children_recursive
 row = next(row for row in fx.field_rows(emitter)
     if row['path'][:2] == ['InitialModule', 'startSpeed'] and row['path'][-1] == 'scalar')
 emitter[row['key']] = float(emitter[row['key']]) + .125
-third = export('parameter', 2)
+third = export('parameter', 2, update=True)
 assert third != second, 'parameter edits exported stale resources'
 root.location.x += .01
-fourth = export('mount-only', 2)
+fourth = export('mount-only', 2, update=True)
 assert fourth != third, 'mount offset not published'
 particle = emitter.eff_effect.particle_mesh
 particle.data.vertices[0].co.x += .01

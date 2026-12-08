@@ -152,7 +152,23 @@ try:
     assert len(addon.material_animation.action_curves(material))==1
     assert bpy.ops.eiem.animation(operation='ADD')=={'FINISHED'}
     assert len(model.action_channels(identity))==before
+    assert bpy.ops.eiem.animation(operation='PACKAGE', identity=identity)=={'FINISHED'}
+    scene = bpy.context.scene
+    other_scene = bpy.data.scenes.new('Other package')
+    for package_scene in (scene, other_scene):
+        if package_scene == other_scene:
+            entry = package_scene.eiem_export_entries.add()
+            entry.kind, entry.animation_id = 'ANIMATION', identity
+        entry = package_scene.eiem_export_entries.add()
+        entry.kind, entry.animation_id = 'ANIMATION', 'OtherAction'
+        package_scene.eiem_export_entry_index = len(package_scene.eiem_export_entries) - 1
     assert bpy.ops.eiem.animation(operation='REMOVE')=={'FINISHED'}
+    for package_scene in (scene, other_scene):
+        assert [entry.animation_id for entry in package_scene.eiem_export_entries
+                if entry.kind == 'ANIMATION'] == ['OtherAction']
+        assert package_scene.eiem_export_entries[package_scene.eiem_export_entry_index].animation_id == 'OtherAction'
+    assert {entry.object for entry in scene.eiem_export_entries if entry.object} == {obj, rig}
+    scene.eiem_export_entries.clear()
     assert not model.all_groups() and action in bpy.data.actions.values()
     assert all(target.animation_data.action==action for target,_ in targets)
 

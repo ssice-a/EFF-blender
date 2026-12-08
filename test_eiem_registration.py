@@ -45,6 +45,10 @@ for cycle in range(3):
     assert bpy.ops.eiem.import_package.get_rna_type() is not None
     assert bpy.ops.eiem.export_package.get_rna_type() is not None
     assert bpy.ops.eiem.export_package.get_rna_type().properties['package_directory'].is_skip_save
+    assert bpy.ops.eiem.export_package.get_rna_type().properties['use_export_list'].is_skip_save
+    assert bpy.ops.eiem.export_list_edit.get_rna_type() is not None
+    assert bpy.context.scene.eiem_export_tab == 'EXPORT'
+    assert not bpy.context.scene.eiem_export_entries
     assert bpy.ops.eiem.export_update.get_rna_type() is not None
     keyconfigs = bpy.context.window_manager.keyconfigs
     keyconfigs.update()

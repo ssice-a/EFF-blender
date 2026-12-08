@@ -48,6 +48,7 @@ try:
     survivor.maximum = 1.5
     survivor.hotkey_increase = 'F7'
     survivor.hotkey_speed = .25
+    addon.plan_shape_controls([mixed])
     preserved = addon.native_export.shape_controls(addon, mixed, True)
     for name, automatic in (('Automatic', True), ('Manual', False)):
         key = mixed.shape_key_add(name=name)

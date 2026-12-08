@@ -75,15 +75,21 @@ class Frame:
         root_components = json.loads(root.get('eff_effect_components', '[]'))
         if any(identity in self.transforms for identity in root_components):
             self.warnings.append('根 Transform 动画尚未回放；根仍使用作者挂载偏移')
-        self.placements = {}
+        self.placements, self.bases = {}, {}
 
     def placement(self, node):
         preview = _module("eiem_effect_preview")
+        bone = preview.mount_bone(self.root, node)
+        if bone not in self.bases:
+            self.bases[bone] = preview.mount_matrix(self.root, bone_name=bone)
+        return self.bases[bone] @ self.local_placement(node)
+
+    def local_placement(self, node):
         key = node.as_pointer()
         if key in self.placements:
             return self.placements[key]
         if node == self.root:
-            result = preview.mount_matrix(self.root)
+            result = Matrix.Identity(4)
         elif node.parent:
             ids = json.loads(node.get('eff_effect_components', '[]'))
             tid = next((i for i in ids if i in self.transforms), None)
@@ -94,9 +100,9 @@ class Frame:
                         Quaternion((q['w'], q['x'], q['y'], q['z'])), Vector(tuple(s[k] for k in 'xyz'))) @ BASIS.to_4x4().inverted()
             else:
                 local = node.matrix_parent_inverse @ node.matrix_basis
-            result = self.placement(node.parent) @ local
+            result = self.local_placement(node.parent) @ local
         else:
-            result = node.matrix_world.copy()
+            result = self.root.matrix_world.inverted() @ node.matrix_world
         self.placements[key] = result
         return result
 

@@ -133,9 +133,10 @@ def _write_pose(curves, rig, frames, samples, protected_by_bone=None):
 
 def _weight_points(tracks, start, end, low, high):
     """Preserve the exact linear envelope, including crossings and clamp edges."""
-    frames = sorted({start, end} | {f for track in tracks for f in track.frames if start < f < end})
+    weighted = [(item if isinstance(item, tuple) else (item, 1.0)) for item in tracks]
+    frames = sorted({start, end} | {f for track, _ in weighted for f in track.frames if start < f < end})
     points = set(frames)
-    values = [tuple(track.weight(frame) for track in tracks) + (low, high) for frame in frames]
+    values = [tuple(track.weight(frame) * scale for track, scale in weighted) + (low, high) for frame in frames]
     for index, (first, last) in enumerate(zip(frames, frames[1:])):
         a, b = values[index:index + 2]
         for right in range(1, len(a)):
@@ -144,7 +145,7 @@ def _weight_points(tracks, start, end, low, high):
                 if delta_a * delta_b < 0:
                     points.add(first + (last - first) * delta_a / (delta_a - delta_b))
     frames = sorted(points)
-    values = [min(high, max(low, *(track.weight(frame) for track in tracks))) for frame in frames]
+    values = [min(high, max(low, *(track.weight(frame) * scale for track, scale in weighted))) for frame in frames]
     indices = _sparse_indices(frames, values, lambda a, b, value, t: abs(a + (b - a) * t - value), 1e-6)
     return [(frames[i], values[i]) for i in indices]
 
@@ -175,7 +176,7 @@ def _selected_shape_keys(context, rig, morphs):
     return result
 
 
-def import_motion(context, model, filepath, *, avatar_path='', factor=0.0, in_place=True,
+def import_motion(context, model, filepath, *, avatar_path='', face_map_path='', factor=0.0, in_place=True,
                   bake_ik=True, use_shape_keys=False, start=0, end=-1, rate=60):
     rig = eiem_animation.target_armature(context)
     if rig.library or rig.data.library:
@@ -187,11 +188,8 @@ def import_motion(context, model, filepath, *, avatar_path='', factor=0.0, in_pl
     if not bones:
         raise ValueError('请选择 EFF 导入的游戏骨架或绑定该骨架的网格')
     body = eiem_vmd_retarget.body_plan(motion, bones, bake_ik)
-    mapped_face = motion.morphs.keys() & eiem_vmd_face.FACE_CONTROLS.keys()
-    native_controls = {}
-    for name in sorted(mapped_face):
-        for control in eiem_vmd_face.FACE_CONTROLS[name]:
-            native_controls.setdefault(control, []).append(motion.morphs[name])
+    native_controls, mapped_face = eiem_vmd_face.map_vmd_morphs(
+        motion.morphs, avatar_path=avatar_path, map_path=face_map_path)
     remaining_morphs = motion.morphs.keys() - mapped_face
     shapes = _selected_shape_keys(context, rig, remaining_morphs) if use_shape_keys else {}
     mapped_shapes = {name for _, tracks in shapes.values() for name in tracks.values()}
@@ -302,7 +300,9 @@ class EFF_OT_import_vmd(ImportHelper, bpy.types.Operator):
     filter_glob: StringProperty(default='*.vmd', options={'HIDDEN'})
     switch_group: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     avatar_path: StringProperty(name='表情预览 Avatar JSON', subtype='FILE_PATH',
-                                description='可选。仅用于 Blender 预览，游戏直接使用角色原生表情控制器')
+                                description='可选。用于 Blender 预览与按目标角色 Avatar 择优匹配表情控制器')
+    face_map_path: StringProperty(name='自定义表情映射表 JSON', subtype='FILE_PATH',
+                                  description='可选。覆盖或扩展内置 VMD 表情查表（EFF_VMD_FACE_MAP/1）')
     distance_scale: bpy.props.FloatProperty(name='VMD 位移比例', default=0, min=0, soft_max=1,
                                             description='0 按目标腿长自动换算，正值手动指定单位比例')
     in_place: BoolProperty(name='原地播放', default=True,
@@ -323,7 +323,7 @@ class EFF_OT_import_vmd(ImportHelper, bpy.types.Operator):
 
     def draw(self, context):
         layout = self.layout
-        for field in ('avatar_path', 'use_shape_keys', 'distance_scale', 'in_place',
+        for field in ('avatar_path', 'face_map_path', 'use_shape_keys', 'distance_scale', 'in_place',
                       'bake_ik', 'start_frame', 'end_frame', 'sample_rate'):
             layout.prop(self, field)
 
@@ -337,6 +337,7 @@ class EFF_OT_import_vmd(ImportHelper, bpy.types.Operator):
             result = import_motion(
                 context, self.model, self.filepath,
                 avatar_path=bpy.path.abspath(self.avatar_path) if self.avatar_path else '',
+                face_map_path=bpy.path.abspath(self.face_map_path) if self.face_map_path else '',
                 factor=self.distance_scale, in_place=self.in_place, bake_ik=self.bake_ik,
                 use_shape_keys=self.use_shape_keys, start=self.start_frame, end=self.end_frame,
                 rate=int(self.sample_rate))

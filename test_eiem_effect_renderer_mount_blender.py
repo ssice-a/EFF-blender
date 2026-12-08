@@ -42,7 +42,9 @@ with tempfile.TemporaryDirectory(prefix="eiem-renderer-mount-") as temporary:
                                  name=mesh_asset, identity="mesh-id")],
                  rendererUses=[dict(mesh=dict(identity="mesh-id"),
                                     ownerPath=renderer_path, bones=[])],
-                 hierarchy=[dict(transform="renderer-id", path=renderer_path)])
+                 hierarchy=[dict(transform="renderer-id", path=renderer_path,
+                                 localPosition=[0, 0, 0], localRotation=[0, 0, 0, 1],
+                                 localScale=[1, 1, 1])])
     manifest = package / "source" / "manifest.json"
     manifest.write_text(json.dumps(proof), encoding="utf-8")
 
@@ -78,7 +80,10 @@ with tempfile.TemporaryDirectory(prefix="eiem-renderer-mount-") as temporary:
     bpy.context.view_layer.objects.active = rig
     rig.select_set(True)
     bpy.ops.object.mode_set(mode="EDIT")
+    root_bone = armature_data.edit_bones.new("Root")
+    root_bone.tail.y = 0.05
     bone = armature_data.edit_bones.new("Hand")
+    bone.parent = root_bone
     bone.tail.y = 0.1
     bpy.ops.object.mode_set(mode="OBJECT")
     rig.select_set(False)
@@ -98,6 +103,31 @@ with tempfile.TemporaryDirectory(prefix="eiem-renderer-mount-") as temporary:
     assert skinned["bone"] == "Root/Hand"
     assert skinned["bones"] == ["Root/Hand"]
 
+    armature_data.bones["Root"]["eiem_path"] = "Root"
+    for source in armature_data.bones:
+        source["eiem_local_position"] = (0, 0, 0)
+        source["eiem_local_rotation"] = (0, 0, 0, 1)
+        source["eiem_local_scale"] = (1, 1, 1)
+        source["eiem_rest_display"] = [value for row in source.matrix_local for value in row]
+    bpy.context.view_layer.objects.active = rig
+    rig.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    tip = armature_data.edit_bones.new("AuthoredTip")
+    tip.parent = armature_data.edit_bones["Hand"]
+    tip.head.y = 0.1
+    tip.tail.y = 0.2
+    bpy.ops.object.mode_set(mode="OBJECT")
+    root.eff_effect.bone = "AuthoredTip"
+    for part in ("", "PartWeapon"):
+        try:
+            attached = editor.attachment(root, part)
+        except ValueError as error:
+            assert not part and "一同导出" in str(error), str(error)
+        else:
+            assert part and attached["bone"] == "Root/Hand/AuthoredTip"
+            assert attached["bones"] == skinned["bones"]
+
+    root.eff_effect.bone = "Hand"
     proof["rendererUses"][0]["bones"] = []
     manifest.write_text(json.dumps(proof), encoding="utf-8")
     try:
@@ -107,5 +137,5 @@ with tempfile.TemporaryDirectory(prefix="eiem-renderer-mount-") as temporary:
     else:
         raise AssertionError("bone attachment accepted a missing source palette")
 
-print("PASS static Renderer mount, exact source proof, bone mount, and missing-palette rejection")
+print("PASS Renderer mount, source and authored bone mounts, and missing-palette rejection")
 addon.unregister()

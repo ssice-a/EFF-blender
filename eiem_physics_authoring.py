@@ -361,10 +361,10 @@ def bone_id(bone):
     return str(bone["eiem_physics_id"])
 
 
-def bones(rig):
+def bones(rig, records=None):
     document.require(rig and rig.type == "ARMATURE", "请选择物理链所属的骨架")
     result = {}
-    for bone, record, source in API["skeleton_author_nodes"](rig):
+    for bone, record, source in (API["skeleton_author_nodes"](rig) if records is None else records):
         key = bone.get("eiem_physics_id")
         if key:
             document.require(key not in result, "骨骼身份重复，请使用新建骨骼：" + bone.name)
@@ -1062,8 +1062,6 @@ def load_complete_author_fields(obj, records, radius, *, mesh_transition=False):
 def author_native_parameters(obj, author):
     """Merge a copied native template with values edited on this author group."""
     merged = {}
-    ensure_author_native_fields(obj)
-    sync_author_direct_fields(obj, include_radius=True)
     saved_fields = author_native_field_records(obj)
     if saved_fields:
         for item in saved_fields:
@@ -1220,6 +1218,14 @@ def native_world(rig, wanted):
     raise ValueError("Physics: 找不到碰撞体绑定骨骼")
 
 
+def _collider_rest_worlds(records):
+    world = []
+    for _bone, (_path, parent, p, q, s), _source in records:
+        matrix = Matrix.LocRotScale(Vector(p), Quaternion((q[3], q[0], q[1], q[2])), Vector(s))
+        world.append(world[parent] @ matrix if parent >= 0 else matrix)
+    return {bone.name: world[index] for index, (bone, _, _) in enumerate(records)}
+
+
 def bind_collider(obj, bone):
     rig = obj.eiem_physics.rig
     obj.eiem_physics.bone_id = bone_id(bone)
@@ -1273,13 +1279,14 @@ def create_collider(rig, bone, shape="CAPSULE", name="碰撞体"):
     return obj
 
 
-def author_document(groups, skeleton_path):
+def author_document(groups, skeleton_path, *, records=None):
     document.require(bool(groups), "请选择物理组")
     document.require(all(o.eiem_physics.kind == "GROUP" for o in groups), "导出对象必须是物理组")
     document.require(not any(o.eiem_physics.mesh_cloth for o in groups), "网格布料暂不支持导出")
     rig = groups[0].eiem_physics.rig
     document.require(all(o.eiem_physics.rig == rig for o in groups), "一份 Physics 只能引用一个共享 Rig")
-    lookup = bones(rig)
+    records = API["skeleton_author_nodes"](rig) if records is None else records
+    lookup = bones(rig, records)
     group_records, collider_objects = [], {}
 
     def bone_path(key):
@@ -1300,6 +1307,7 @@ def author_document(groups, skeleton_path):
                              "复制碰撞体后身份冲突，请通过添加碰撞体创建")
             collider_objects[cid] = c
             refs.append(cid)
+        ensure_author_native_fields(obj)
         author = {"parameters": {k: getattr(p, k) for k in document.PARAMETERS},
                   "radius": author_radius_record(obj)}
         record = {"id": p.identity, "name": p.label,
@@ -1309,6 +1317,7 @@ def author_document(groups, skeleton_path):
             "colliders": sorted(refs)}
         group_records.append(record)
     colliders = []
+    worlds = _collider_rest_worlds(records) if collider_objects else {}
     for cid, obj in sorted(collider_objects.items()):
         p = obj.eiem_physics
         document.require(obj.parent is None and len(obj.constraints) == 1 and
@@ -1325,7 +1334,7 @@ def author_document(groups, skeleton_path):
         bone = lookup[p.bone_id][0]
         document.require(obj.constraints[0].subtarget == bone.name, "碰撞体绑定名称已变化，请点击重新绑定")
         constraint = obj.constraints[0]
-        inverse = bone.matrix_local.inverted() @ native_world(rig, bone)
+        inverse = bone.matrix_local.inverted() @ API["unity_transform_matrix_to_blender"](worlds[bone.name])
         document.require(all(getattr(constraint, "use_"+channel+"_"+axis)
                              for channel in ("location", "rotation", "scale") for axis in "xyz") and
                          max(abs(constraint.inverse_matrix[r][c]-inverse[r][c]) for r in range(4) for c in range(4)) < 1e-5,
@@ -1373,7 +1382,7 @@ def author_document(groups, skeleton_path):
               "purpose": "authoring", "coordinate": document.COORDINATE,
               "backend": "BeyondDynamicBone", "id": str(identity), "skeleton": skeleton_path,
               "groups": group_records, "colliders": colliders}
-    paths = {record[0] for bone, record, source in API["skeleton_author_nodes"](rig)}
+    paths = {record[0] for _, record, _ in records}
     return document.validate(result, paths)
 
 

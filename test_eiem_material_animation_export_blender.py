@@ -50,8 +50,12 @@ try:
     animation_id='Animation'+clip.identity
     if animation_id not in ini or 'MaterialAnimation'+clip.identity in ini:
         raise AssertionError('Material curves must use the unified Animation declaration')
-    tracks=[dict(ini[section]) for section in ini.sections() if section.startswith('MaterialTrack')]
-    tracks=[row for row in tracks if row.get('property')=='_MainTexUVRotateMat']
+    modules,_=addon.native_export.pack_modules()
+    library=addon.native_export.shared_resources.native_tool_file('eff_author_assets.dll')
+    tracks=modules['author_format3'].read_controls_ini(destination,ini,library)['material_tracks']
+    tracks=[dict(track, variable=variable) for variable,track in tracks.items()
+            if track['property']=='_MainTexUVRotateMat']
+    assert not any(section.startswith('MaterialTrack') for section in ini)
     if sorted(int(row['component']) for row in tracks)!=[0,1,2,3]:
         raise AssertionError('INI does not declare all four UV rotation matrix components')
     if len({row['variable'] for row in tracks})!=4:
@@ -60,9 +64,8 @@ try:
     if sorted(int(key.split('.',1)[1]) for key in animation if key.startswith('track.'))!=[0,1,2,3]:
         raise AssertionError('Unified Animation does not reference all four material tracks')
     samples_id=animation['samples']
-    modules,_=addon.native_export.pack_modules()
     sample_channels,_=modules['author_format3'].decode_animation_samples(
-        (destination/ini[samples_id]['path']).read_bytes())
+        (destination/ini[samples_id]['path']).read_bytes(),library)
     if len(sample_channels)!=4 or {len(channel) for channel in sample_channels}!={201}:
         raise AssertionError('Unified Animation sample resource does not contain four 201-sample tracks')
     material_tracks={row['variable']:int(row['component']) for row in tracks}
@@ -72,7 +75,7 @@ try:
         actual=[by_component[component][index] for index in (0,100,200)]
         if any(abs(a-b)>1e-5 for a,b in zip(actual,expected)):
             raise AssertionError('UV rotation matrix samples differ: '+str((component,actual)))
-    modules['author_format3'].read_format3_directory(destination)
+    modules['author_format3'].read_format3_directory(destination,library)
     print('PASS direct material Action export:',clip.identity,
           'tracks=4','samples=201','writer=',result.get('format3Writer'),flush=True)
 finally:pass

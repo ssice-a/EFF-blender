@@ -49,7 +49,7 @@ def dependencies(roots):
     return set(obj for root in roots for obj in chain(root))
 
 
-def graphs(roots, animation, basis):
+def graphs(roots, animation, basis, *, animation_ids=None):
     by_top = {}
     for root in roots:
         nodes = chain(root)
@@ -85,6 +85,8 @@ def graphs(roots, animation, basis):
             graph_id = graph_name + '_' + str(suffix);suffix += 1
         graph = dict(id=graph_id, nodes=nodes, animations=[])
         ids = {c.identity for o in ordered for c in o.eiem_bone_animations if c.enabled}
+        if animation_ids is not None:
+            ids.intersection_update(animation_ids)
         for group in sorted(ids):
             members = [(o,c) for o,c in animation.bone_group_members(group) if o in objects and c.enabled]
             c = members[0][1]
@@ -125,8 +127,8 @@ def graphs(roots, animation, basis):
     return result
 
 
-def assemble(roots, rows, animation, basis):
-    table = graphs(roots, animation, basis)
+def assemble(roots, rows, animation, basis, *, animation_ids=None):
+    table = graphs(roots, animation, basis, animation_ids=animation_ids)
     for root,row in zip(roots,rows):
         if root.eff_effect.mount:
             graph,node = table[root.eff_effect.mount]

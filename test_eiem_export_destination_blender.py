@@ -7,7 +7,6 @@ import importlib
 import json
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 import bpy
 
@@ -27,9 +26,11 @@ real_execute = addon.EFF_OT_export.execute
 invoke_in_background = False
 
 
-def record_export(destination, **_kwargs):
+def record_export(destination, **kwargs):
     destinations.append(Path(destination).resolve())
-    return dict(meshes=0, materials=0, textures=0, effects=1, exportSeconds=0)
+    clips = {'update-animation': 'Update animation'} if kwargs['partial'] else {}
+    return dict(meshes=0, materials=0, textures=0, effects=1, exportSeconds=0,
+                authorAnimations=clips)
 
 
 def accept_dialog(operator, context, event):
@@ -49,7 +50,7 @@ def dispatch(operator, context):
 
 original = (addon.selected_export_resources, addon.ExportHelper.invoke, addon.export_package)
 try:
-    addon.selected_export_resources = lambda context=None: ([], [], [SimpleNamespace(emitters=None)], [])
+    addon.selected_export_resources = lambda context=None, **_kwargs: ([], [], [], [])
     addon.ExportHelper.invoke = accept_dialog
     addon.export_package = record_export
     addon.EFF_OT_export.execute = dispatch
@@ -59,9 +60,13 @@ try:
     assert bpy.ops.eiem.export_package('EXEC_DEFAULT', directory=str(visible),
         filepath=str(visible / 'ignored-filename'), package_directory=str(internal)) == {'FINISHED'}
     assert destinations[-1] == internal
+    internal.mkdir(exist_ok=True)
+    version = addon.native_export.LATEST_INI_SCRIPT_VERSION
+    (internal / 'mod.ini').write_text(f'[Mod]\nformat=3\nid=internal\nscript_version={version}\nassembly_version=1\n', encoding='utf-8')
     bpy.context.scene.eiem_export_mod_name = 'renamed-for-next-export'
     assert bpy.ops.eiem.export_update('EXEC_DEFAULT') == {'FINISHED'}
     assert destinations[-1] == internal, 'quick update stopped reusing its exact destination'
+    assert not bpy.context.scene.eiem_export_entries, 'quick update initialized the package list'
     # Reproduce already-remembered properties from an older add-on session.
     previous = bpy.context.window_manager.operator_properties_last('eiem.export_package')
     previous.package_directory = str(internal)

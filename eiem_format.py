@@ -4,6 +4,7 @@ This module deliberately has no Blender dependency so protocol behavior can be
 tested and reused without starting Blender.
 """
 
+import base64
 import configparser
 import hashlib
 import io
@@ -11,6 +12,7 @@ import json
 import math
 import struct
 import zipfile
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 
@@ -154,7 +156,7 @@ def parse_ini(root):
             if word in control_words or conditional_depth:
                 continue
             lines.append(line)
-    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=False)
     parser.optionxform = str
     parser.read_string("".join(lines), source=str(Path(root) / "mod.ini"))
     return parser
@@ -337,6 +339,12 @@ def read_effmat_source(data):
     return values
 
 
+def material_import_line(snapshot):
+    """Preserve the complete author import record in a compact EFFMAT comment."""
+    compressed = zlib.compress(snapshot.encode('utf-8'))
+    return ';EFF_MATERIAL_IMPORT_ZLIB=' + base64.b64encode(compressed).decode('ascii')
+
+
 def read_effmat_snapshot(data):
     """Decode a sparse editable EFFMAT snapshot stored by a Format 3 Mod."""
     values = _read_effmat_values(data)
@@ -345,7 +353,13 @@ def read_effmat_snapshot(data):
         raise ValueError("format-3 Material author snapshot header differs")
     for line in data.decode('utf-8-sig').splitlines():
         if line.startswith(';EFF_MATERIAL_IMPORT='):
-            values['_native_bindings'] = line.split('=',1)[1]
+            values['_native_bindings'] = line.split('=', 1)[1]
+        elif line.startswith(';EFF_MATERIAL_IMPORT_ZLIB='):
+            try:
+                compressed = base64.b64decode(line.split('=', 1)[1], validate=True)
+                values['_native_bindings'] = zlib.decompress(compressed).decode('utf-8')
+            except (ValueError, zlib.error) as error:
+                raise ValueError('EFFMAT import metadata is invalid') from error
     return values
 
 
@@ -429,8 +443,8 @@ def bind_effmat_texture_ids(data, texture_edits):
     return ("\n".join(output) + "\n").encode("utf-8")
 
 
-def read_format3_mesh_resource(path):
-    """Read the editable EFFMESH snapshot stored after the native Mesh bytes."""
+def read_format3_mesh_resource(path, *, metadata_only=False, snapshot_only=False):
+    """Read Mesh metadata and optionally the editable snapshot after native bytes."""
     path = Path(path)
     header_struct = struct.Struct("<16sIIQQ32s")
     with path.open("rb") as stream:
@@ -451,8 +465,8 @@ def read_format3_mesh_resource(path):
         part, _file, _logical_path, _marker, _native_hash, _material = (
             reader.string() for _ in range(6))
         vertex_count, index_count = reader.integer(), reader.integer()
-        reader.strings()  # bone paths
-        reader.strings()  # shape names
+        bone_paths = reader.strings()
+        shape_names = reader.strings()
         count = reader.integer()
         if count > (len(metadata) - reader.pos) // 8:
             raise ValueError("format-3 Mesh binding hash count differs")
@@ -468,16 +482,38 @@ def read_format3_mesh_resource(path):
         if (not part or native_bytes <= 0 or author_bytes <= 0 or
                 native_bytes + author_bytes != payload_bytes or len(author_hash) != 64):
             raise ValueError("format-3 Mesh native/editable payload ranges differ")
+        if metadata_only:
+            return {"part": part, "vertex_count": vertex_count, "index_count": index_count,
+                    "bone_paths": bone_paths, "shape_names": shape_names}
         stream.seek(header_struct.size + metadata_bytes + native_bytes)
         author_data = stream.read(author_bytes)
         if len(author_data) != author_bytes or hashlib.sha256(author_data).hexdigest().upper() != author_hash.upper():
             raise ValueError("format-3 editable Mesh snapshot checksum differs")
+    if snapshot_only:
+        return author_data
     payload = decode_mesh(author_data)
     if payload["vertex_count"] != vertex_count or len(payload["indices"]) != index_count:
         raise ValueError("format-3 editable Mesh geometry counts differ from native Mesh metadata")
     payload["part"] = part
     payload["author_hash"] = author_hash.upper()
     return payload
+
+
+def mesh_snapshot_geometry(data):
+    """Ignore only the editable display name when comparing exported snapshots."""
+    reader = Reader(data)
+    if reader.take(8) != MAGIC_MESH or reader.i32() != 6:
+        raise ValueError("Mesh snapshot signature/version differs")
+    reader.string()  # coordinate convention
+    reader.string()  # source provenance
+    before_name = reader.pos
+    reader.string()
+    view = memoryview(data)
+    return view[:before_name], view[reader.pos:]
+
+
+def format3_mesh_vertex_count(path):
+    return read_format3_mesh_resource(path, metadata_only=True)["vertex_count"]
 
 
 def read_format3_material_resource(path, expected_id=None, expected_file=None):
@@ -592,7 +628,7 @@ def decode_format3_physics_snapshot(data):
     return document, skeleton
 
 
-def read_format3_physics_resource(path, expected_id=None, expected_file=None):
+def read_format3_physics_resource(path, expected_id=None, expected_file=None, *, include_native=False):
     """Read the runtime Physics input and editable author snapshot from one resource."""
     path = Path(path)
     header_struct = struct.Struct("<16sIIQQ32s")
@@ -632,8 +668,11 @@ def read_format3_physics_resource(path, expected_id=None, expected_file=None):
                 len(author) != author_bytes or hashlib.sha256(author).hexdigest().upper() != author_hash):
             raise ValueError("format-3 Physics native/author checksum differs")
     document, skeleton = decode_format3_physics_snapshot(author)
-    return {"id": resource_id, "file": expected_file or resource_file, "targets": targets,
-            "document": document, "skeleton": skeleton}
+    result = {"id": resource_id, "file": expected_file or resource_file, "targets": targets,
+              "document": document, "skeleton": skeleton}
+    if include_native:
+        result["native"] = native
+    return result
 
 
 def format3_effect_attachment(section, declaration, snapshot):
@@ -674,16 +713,22 @@ def format3_effect_attachment(section, declaration, snapshot):
     return result
 
 
-def encode_format3_effect_snapshot(source_archive, workspace, attachment, edit=None):
+def encode_format3_effect_snapshot(source_archive, workspace, attachment, edit=None, *, mounts=()):
     source_archive = bytes(source_archive)
-    document = {"format": "EFF_EFFECT_AUTHOR3", "version": 1,
-                "workspace": workspace, "attachment": attachment}
+    version = 1 if workspace is not None else 2
+    document = {"format": "EFF_EFFECT_AUTHOR3", "version": version, "attachment": attachment}
+    if version == 1:
+        document["workspace"] = workspace
+    if mounts:
+        document["mounts"] = list(mounts)
     if edit is not None:
         document["edit"] = edit
     author = json.dumps(document, ensure_ascii=False, separators=(",", ":"),
                         allow_nan=False).encode("utf-8")
+    if version == 2:
+        author = zlib.compress(author)
     return EFFECT_AUTHOR3_HEADER.pack(
-        MAGIC_EFFECT_AUTHOR3, 1, len(source_archive), len(author),
+        MAGIC_EFFECT_AUTHOR3, version, len(source_archive), len(author),
         hashlib.sha256(source_archive).digest(), hashlib.sha256(author).digest()
     ) + source_archive + author
 
@@ -693,7 +738,7 @@ def decode_format3_effect_snapshot(data):
         raise ValueError("format-3 Effect author snapshot is truncated")
     magic, version, archive_bytes, author_bytes, archive_hash, author_hash = EFFECT_AUTHOR3_HEADER.unpack_from(data)
     start = EFFECT_AUTHOR3_HEADER.size
-    if (magic != MAGIC_EFFECT_AUTHOR3 or version != 1 or not archive_bytes or not author_bytes or
+    if (magic != MAGIC_EFFECT_AUTHOR3 or version not in (1, 2) or not archive_bytes or not author_bytes or
             archive_bytes + author_bytes != len(data) - start):
         raise ValueError("format-3 Effect author snapshot extents differ")
     archive = data[start:start + archive_bytes]
@@ -702,12 +747,19 @@ def decode_format3_effect_snapshot(data):
             hashlib.sha256(author).digest() != author_hash):
         raise ValueError("format-3 Effect author snapshot checksum differs")
     try:
+        if version == 2:
+            inflater = zlib.decompressobj()
+            author = inflater.decompress(author, 256 * 1024 * 1024 + 1)
+            if not inflater.eof or inflater.unused_data or len(author) > 256 * 1024 * 1024:
+                raise ValueError("format-3 Effect compressed author extent differs")
         value = json.loads(author.decode("utf-8", "strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, zlib.error) as error:
         raise ValueError("format-3 Effect author document is invalid") from error
-    if (value.get("format") != "EFF_EFFECT_AUTHOR3" or value.get("version") != 1 or
-            not isinstance(value.get("workspace"), dict) or
-            not isinstance(value.get("attachment"), dict)):
+    if (not isinstance(value, dict) or value.get("format") != "EFF_EFFECT_AUTHOR3" or
+            value.get("version") != version or not isinstance(value.get("attachment"), dict) or
+            (version == 1 and not isinstance(value.get("workspace"), dict)) or
+            not isinstance(value.get('mounts', []), list) or
+            any(not isinstance(row, dict) for row in value.get('mounts', []))):
         raise ValueError("format-3 Effect author document structure differs")
     if "edit" in value:
         edit = value["edit"]
@@ -731,6 +783,14 @@ def decode_format3_effect_snapshot(data):
         raise ValueError("format-3 Effect source archive is invalid") from error
     value["_source_archive"] = archive
     return value
+
+
+def effect_snapshot_attachment(snapshot, declaration):
+    index = declaration.get('author_mount', '0')
+    rows = [snapshot['attachment'], *snapshot.get('mounts', ())]
+    if not index.isdecimal() or len(index) > 10 or int(index) >= len(rows):
+        raise ValueError('特效作者快照中的挂点序号无效：' + index)
+    return rows[int(index)]
 
 
 _EFFECT_SOURCE_ARCHIVES = OrderedDict()
@@ -787,7 +847,7 @@ def _effect_source_archive(source, replacements=None, omitted=()):
     return result
 
 
-def encode_format3_effect_source(source, workspace, attachment, edit=None):
+def encode_format3_effect_source(source, workspace, attachment, edit=None, *, compact=False, mounts=()):
     """Create an editable Effect snapshot directly from its author directory."""
     attachment = {
         key: value for key, value in attachment.items()
@@ -799,10 +859,11 @@ def encode_format3_effect_source(source, workspace, attachment, edit=None):
         from eiem_effect_source import author_projection
     replacements, omitted, workspace, edit = author_projection(source, workspace, edit)
     archive = _effect_source_archive(source, replacements, omitted)
-    return encode_format3_effect_snapshot(archive, workspace, attachment, edit)
+    return encode_format3_effect_snapshot(archive, None if compact else workspace, attachment, edit,
+                                          mounts=mounts)
 
 
-def encode_format3_effect_author(source, workspace, attachment, edit):
+def encode_format3_effect_author(source, workspace, attachment, edit, *, compact=False, mounts=()):
     """Encode a clean source baseline together with its current edit delta."""
     workspace = dict(workspace)
     edit = dict(edit)
@@ -813,7 +874,7 @@ def encode_format3_effect_author(source, workspace, attachment, edit):
     for field in ("sourceManifestSha256", "sourceEffectSha256"):
         if workspace.get(field, "").upper() != edit.get(field, "").upper():
             raise ValueError("format-3 Effect author source digest differs: " + field)
-    return encode_format3_effect_source(source, workspace, attachment, edit)
+    return encode_format3_effect_source(source, workspace, attachment, edit, compact=compact, mounts=mounts)
 
 
 def write_format3_effect_snapshot(path, source, workspace, attachment):
@@ -936,14 +997,19 @@ def _extract_effect_source(package_bytes, source, entries):
 
 def materialize_format3_effect_author_resource(path, expected_id, expected_file, cache_root):
     result = read_format3_effect_author_resource(path, expected_id, expected_file)
+    return materialize_effect_author_snapshot(result, cache_root)
+
+
+def materialize_effect_author_snapshot(result, cache_root):
+    if __package__:
+        from . import eiem_effect_document
+    else:
+        import eiem_effect_document
     source = materialize_effect_source(result["_source_archive"], cache_root)
-    workspace = result["workspace"]
+    workspace = result.get('workspace')
+    workspace = eiem_effect_document.load_source(source) if workspace is None else dict(workspace)
     workspace["source"] = str(source)
     if "edit" in result:
-        try:
-            from . import eiem_effect_document
-        except ImportError:
-            import eiem_effect_document
         eiem_effect_document.apply_edit(workspace, result["edit"])
         if result['edit'].get('resourceBindings'):
             workspace['author_resource_bindings'] = result['edit']['resourceBindings']

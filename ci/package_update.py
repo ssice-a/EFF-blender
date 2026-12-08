@@ -36,7 +36,7 @@ def build(output, revision, name=None, framework_root=None):
         if path.name == '__init__.py' or path.name.startswith('eiem_'):
             shutil.copy2(path, package / path.name)
     shutil.copytree(ROOT / 'physics_presets', package / 'physics_presets', dirs_exist_ok=True)
-    for name_ in ('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES'):
+    for name_ in ('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES', 'vmd_face_map.json'):
         shutil.copy2(ROOT / name_, package / name_)
     source = ast.parse((ROOT / '__init__.py').read_text('utf-8'))
     info = next(ast.literal_eval(node.value) for node in source.body if isinstance(node, ast.Assign)

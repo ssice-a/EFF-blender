@@ -319,9 +319,10 @@ def _restore_shape_animations(state, meshes, shape_bindings, fps):
 def _restore_material_animations(state, materials, fps):
     by_material = {}
     for clip in state["animations"].values():
-        for variable, samples in clip["tracks"].items():
-            track = state["material_tracks"].get(variable)
-            if track is None:
+        for driver, track in state["material_tracks"].items():
+            variable = track.get("sample_variable") or driver
+            samples = clip["tracks"].get(variable)
+            if samples is None:
                 continue
             material = materials.get(track["material"])
             if material is None:
@@ -345,7 +346,9 @@ def _restore_material_animations(state, materials, fps):
                 samples_count = len(next(iter(components_by_index.values())))
                 expected_components = 1 if kind == "FLOAT" else 4
                 if set(components_by_index) != set(range(expected_components)):
-                    raise ValueError("INI material animation has an incomplete channel: " + property_name)
+                    # Handwritten v2 rules may sample a subset of color/vector components;
+                    # preserve them verbatim in program_source instead of failing import.
+                    continue
                 settings = _settings(clip, samples_count, fps)
                 item = material.eiem_material_animations.add()
                 item.action = action
@@ -455,6 +458,7 @@ def restore_format3_controls(state, meshes, skeletons, skeleton_payloads,
         "controls": {k: v for k, v in state["controls"].items() if k not in state.get('program_bindings', ())},
         "program_source": state.get('program_source', {}),
         "program_rule_bindings": state.get('program_rule_bindings', []),
+        "material_sample_rules": state.get('material_sample_rules', {}),
         "visibility": visibility,
         "key_switch_enabled": state.get("key_switch_enabled", True),
         "script_version": state.get('script_version', 0),

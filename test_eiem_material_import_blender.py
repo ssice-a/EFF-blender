@@ -155,7 +155,8 @@ class MaterialImportTests(unittest.TestCase):
                            type="Texture", path="packages/test/noise.png")])
         author = (f"format=EFFMAT\nversion=1\noverrides=true\nsource={source}\nname=Body\n"
                   "float._Gloss=0.4\nkeyword._MASK=1\n"
-                  "color._Accent=0,1,0,1\n;EFF_MATERIAL_IMPORT=" + json.dumps(record) + "\n")
+                  "color._Accent=0,1,0,1\n" +
+                  addon.format_io.material_import_line(json.dumps(record)) + "\n")
         path.write_bytes(encode_material_resource(
             "MaterialBody", "materials/body.effres", source, "Body", author.encode()))
 
@@ -179,6 +180,8 @@ class MaterialImportTests(unittest.TestCase):
                 self.assertTrue(material["eiem_texture._BaseMap"].endswith("body.dds"))
                 by_section = {i["eiem_section"]: i for i in bpy.data.images if i.get("eiem_section")}
                 payload, _ = addon.material_override_payload(material, by_section, True)
+                restored = addon.format_io.read_effmat_snapshot(('\n'.join(payload) + '\n').encode())
+                self.assertEqual(json.loads(restored['_native_bindings']), record)
                 self.assertIn("float._Gloss=0.4", payload)
                 self.assertNotIn("float._UseMask=1.0", payload)
                 self.assertIn("keyword._MASK=1", payload)

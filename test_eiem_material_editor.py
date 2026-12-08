@@ -82,7 +82,7 @@ try:
     del hdr['eff_preview_instance']
     exporter = package.eiem_blender_addon.native_export
     source = exporter.material_parameter_program('', {'MaterialCloth': [data]})
-    assert 'material=MaterialCloth\nproperty=_BaseColor\nchannel=a\n' in source
+    assert 'target=MaterialCloth\ndo=target.color._BaseColor.a = $mat_' in source
     assert 'default=1.5\npublic=true\nlabel=透明度\nui.type=slider\nmin=0\nmax=2\n' in source
     assert bpy.ops.eiem.material_parameter(material_name=hdr.name, key=parameter_key, channel='a',
                                            label='透明度', widget='SLIDER', maximum=1,

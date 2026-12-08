@@ -226,16 +226,54 @@ class Format3PublicationTests(unittest.TestCase):
             preserved_bindings=[dict(
                 id="KeyCustomMode", variable="$mode", type="cycle", key="F7",
                 speed=1.0, label="Mode", values=[0.0, 1.0, 2.0])],
-            key_switch_enabled=False)
+            key_switch_enabled=False, script_version=1)
         parser = author_format3.configparser.ConfigParser(interpolation=None)
         parser.optionxform = str
         parser.read(output / "mod.ini", encoding="utf-8")
         restored = author_format3.read_controls_ini(output, parser)
+        self.assertNotIn("Constants", parser)
+        self.assertFalse(any(section.startswith("Control") for section in parser))
+        self.assertEqual(parser["Parameter_mode"]["variable"], "$mode")
+        self.assertEqual(parser["Parameter_mode"]["public"], "true")
         self.assertEqual(restored["defaults"]["$mode"], 1.0)
         self.assertEqual(restored["controls"]["$mode"]["maximum"], 2.0)
         self.assertEqual(restored["bindings"][0]["id"], "KeyCustomMode")
         self.assertEqual(restored["bindings"][0]["values"], [0.0, 1.0, 2.0])
         self.assertEqual(parser.get("Mod", "key_switch_enabled"), "0")
+
+    def test_material_animation_uses_a_script_rule_and_preserves_it_on_reexport(self):
+        output = self.root / 'sampled-material'
+        output.mkdir()
+        material = 'MaterialCoat'
+        variable = '$emission_0123456789abcdef'
+        clip = dict(id='Pulse', label='Pulse', duration=1, speed=1, loop=False, autoplay=False,
+                    targets=[dict(material=material, variable=variable, property='_Emission',
+                                  kind='FLOAT', component=0, samples=[0.0, 1.0])])
+        # This exercises the shared author control reader without needing a
+        # native material snapshot. Material IO is validated elsewhere.
+        def write(path, source=None, declared_samples=()):
+            ini = configparser.ConfigParser(interpolation=None)
+            ini.optionxform = str
+            ini['Mod'] = dict(format='3', id='Sampled', controls='ini', script_version='2')
+            ini[material] = dict(path='materials/coat.effres')
+            state = author_format3._controls_resource('Sampled', [], [], [clip], [], return_state=True)
+            author_format3._write_controls_ini(path, ini, state, {}, declared_samples=declared_samples)
+            if source:
+                ini.read_string(source)
+            author_format3._write_ini(path, ini)
+            return ini, author_format3.read_controls_ini(path, ini)
+
+        ini, state = write(output)
+        rule = 'RuleMaterialSample_' + variable[1:]
+        self.assertNotIn('MaterialTrack1', ini)
+        self.assertEqual(ini[rule]['when'], f'animation.sampled({variable})')
+        self.assertEqual(state['material_tracks'][variable]['material'], material)
+        self.assertEqual(state['animations']['Pulse']['tracks'][variable], [0.0, 1.0])
+        revised = state['program_source'][rule].replace(f'[{rule}]', '[RuleCustomPulse]')
+        again, restored = write(output, revised, {variable})
+        self.assertNotIn(rule, again)
+        self.assertIn('RuleCustomPulse', restored['program_source'])
+        self.assertEqual(restored['material_tracks'], state['material_tracks'])
 
     def test_imported_visibility_remains_required_after_adding_a_new_switch(self):
         original = ("variable", 0.0, "$enabled", None, None)
@@ -409,6 +447,27 @@ class Format3PublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Root/Long"):
             read_format3_directory(output)
 
+    def test_export_rejects_pose_rule_for_deleted_bone(self):
+        output = self.root / "deleted_pose_bone"
+        output.mkdir()
+        rest = ((0, 0, 0), (0, 0, 0, 1), (1, 1, 1))
+        skeleton = dict(id="skirt", data=bone_codec.encode_skeleton([
+            ("Root", -1, *rest), ("Root/Thigh", 0, *rest), ("Root/Guide", 0, *rest),
+        ], source_nodes=[True, True, False]))
+        source = ("[BoneThigh]\nskeleton=Skeletonskirt\npath=Root/Thigh\naxis=0,0,1\n\n"
+                  "[BoneGuide]\nskeleton=Skeletonskirt\npath=Root/Guide\naxis=0,0,1\n\n"
+                  "[RuleLift]\nsource=BoneThigh\ntarget=BoneGuide\nlimits=0,50\n"
+                  "do=target.rotation_offset = source.angle\n")
+        author_format3.write_format3_directory(
+            output, "Skirt", [], {}, [], [], [], [], [], skeletons=[skeleton],
+            control_program_source=source, script_version=2)
+        self.assertEqual(read_format3_directory(output)["format"], 3)
+
+        manifest = output / "mod.ini"
+        manifest.write_text(manifest.read_text("utf-8").replace("Root/Guide", "Root/OldGuide"), "utf-8")
+        with self.assertRaisesRegex(ValueError, r"\[RuleLift\].*Root/OldGuide"):
+            read_format3_directory(output)
+
     def test_shape_and_bone_tracks_share_one_animation_clip_and_timeline(self):
         output = self.root / "mixed-animation"
         output.mkdir()
@@ -575,29 +634,43 @@ class Format3PublicationTests(unittest.TestCase):
         part = dict(partId="Body", object="Body", vertices=3, indices=3,
                     bonePaths=[], shapeNames=[], authorData=b"editable mesh",
                     material="MaterialBody", materialScope="visible",
-                    materialBindings=[(mesh_path, "Body", material_path, "Original")])
-        rules = [dict(hidden=False, parts=["Body"], targets=[
-            dict(level=0, sourcePath=mesh_path, sourceAsset="Body")])]
+                    materialBindings=[(mesh_path, "Body", material_path, "Original"),
+                                      (mesh_path, "BodyLOD1", material_path, "OriginalLOD1")])
+        detail = dict(part, partId="Detail", object="Detail",
+                      materialBindings=list(reversed(part["materialBindings"])))
+        rules = [dict(hidden=False, parts=["Body", "Detail"], targets=[
+            dict(level=0, sourcePath=mesh_path, sourceAsset="Body"),
+            dict(level=1, sourcePath=mesh_path, sourceAsset="BodyLOD1")])]
         materials = {"MaterialBody": dict(id="MaterialBody", textureEdits=[],
                     sourcePath=material_path, sourceAsset="Donor",
                     authorData=b"format=EFFMAT\nversion=1\noverrides=true\n"
                                b"source=assets/game/body.mat\nname=Donor\n")}
-        written = author_format3.write_format3_directory(output, "ScopedMaterial", [part],
+        written = author_format3.write_format3_directory(output, "ScopedMaterial", [part, detail],
                                                          materials, [], rules, [], [], [])
-        mesh = output / "meshes" / "Body.effres"
-        mesh.parent.mkdir(parents=True, exist_ok=True)
-        mesh.write_bytes(author_format3.encode_resource_file(1, b"mesh metadata", b"mesh"))
-        read_format3_directory(output)
         ini = written["_ini"]
-        self.assertEqual(ini["PartBody"]["material_scope"], "visible")
-        self.assertEqual(ini["PartBody"]["material_binding.0.mesh.path"], mesh_path)
-        self.assertEqual(ini["PartBody"]["material_binding.0.material.path"], material_path)
-        self.assertEqual(ini["PartBody"]["material_binding.0.material.asset"], "Original")
+        for name in ("PartBody", "PartDetail"):
+            mesh = output / ini[ini[name]["mesh"]]["path"]
+            mesh.parent.mkdir(parents=True, exist_ok=True)
+            mesh.write_bytes(author_format3.encode_resource_file(1, b"mesh metadata", b"mesh"))
+        read_format3_directory(output)
+        self.assertEqual(ini["PartBody"]["material_scope"], "SourceSlots1")
+        self.assertEqual(ini["PartDetail"]["material_scope"], "SourceSlots1")
+        self.assertNotIn("material_slot", ini["PartBody"])
+        self.assertNotIn("material_binding.0.mesh.path", ini["PartBody"])
+        self.assertEqual(ini["SourceSlots1"]["scope"], "visible")
+        self.assertEqual(ini["SourceSlots1"]["binding.0.mesh.path"], mesh_path)
+        self.assertEqual(ini["SourceSlots1"]["binding.0.material.path"], material_path)
+        self.assertEqual(ini["SourceSlots1"]["binding.0.material.asset"], "Original")
+        self.assertEqual(ini["SourceSlots1"]["binding.1.mesh.asset"], "BodyLOD1")
         path = output / "mod.ini"
         original = path.read_text(encoding="utf-8")
-        path.write_text(original.replace("material_scope=visible", "material_scope=all"),
+        path.write_text(original.replace("scope=visible", "scope=all"),
                         encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "scope cannot restrict"):
+        with self.assertRaisesRegex(ValueError, "SourceSlots requires visible or shadows"):
+            read_format3_directory(output)
+        path.write_text(original.replace("material_scope=SourceSlots1", "material_scope=SourceSlots2"),
+                        encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "SourceSlots reference is unresolved"):
             read_format3_directory(output)
 
     def test_effect_attachment_uses_declared_format3_part_id(self):
@@ -883,14 +956,19 @@ class Format3PublicationTests(unittest.TestCase):
                           native=native, targets=targets)])
         ini = written['_ini']
         resource = ini['ResourcePhysics']
-        mapping = {(resource[f'bind.{i}.source.path'], resource[f'bind.{i}.source.asset']):
-                   (resource[f'bind.{i}.rule'], resource[f'bind.{i}.lod']) for i in range(3)}
-        self.assertEqual(mapping, {targets[0]: ('ReplaceA', '0'),
-                                  targets[1]: ('ReplaceA', '1'), targets[2]: ('ReplaceB', '0')})
+        self.assertNotIn('targets', resource)
+        self.assertFalse(any('.source.' in field for field in resource))
+        rules, mapping = author_format3.physics_target_bindings(ini, 'ResourcePhysics', set(targets))
+        self.assertEqual(rules, {'ReplaceA', 'ReplaceB'})
+        self.assertEqual(mapping, {target: target for target in targets})
         path = output / resource['path']
         before = path.read_bytes()
         author_format3._validate_physics_resource(output, resource['path'],
             'ResourcePhysics', ini, len(native + author))
+        for i in range(3):
+            rule, lod = resource[f'bind.{i}.rule'], int(resource[f'bind.{i}.lod'])
+            source = author_format3.mesh_lod_targets(ini[rule], rule)[lod]
+            resource[f'bind.{i}.source.path'], resource[f'bind.{i}.source.asset'] = source
         ini['ReplaceA']['target.path'] = 'assets/game/new_a.mesh'
         ini['ReplaceA']['target.asset'] = 'NewA'
         ini['ReplaceA']['lod.1.path'] = 'assets/game/new_a_lod1.mesh'
@@ -935,6 +1013,84 @@ class Format3PublicationTests(unittest.TestCase):
             ini.write(stream)
         with self.assertRaisesRegex(ValueError, "author resource is unresolved"):
             read_format3_directory(self.root)
+
+    def test_v2_assembly0_cloth_profile_standalone_sourceslots_and_sampled_fanout(self):
+        # Explicit assembly_version=0 and ClothProfile on logic Mod
+        logic_dir = self.root / "logic-cloth"
+        logic_dir.mkdir()
+        (logic_dir / "mod.ini").write_text(
+            "[Mod]\nformat=3\nid=ClothLogic\ntype=logic\ncontrols=ini\nscript_version=2\nassembly_version=0\n\n"
+            "[ClothProfileSoft]\ngravity=0.5\ndamping=0.2\n\n"
+            "[RuleSoftSkirt]\nscope=global\ntarget=game.character.bones\nmatch=**/Hips/Skirt_01\n"
+            "do=simulate ClothProfileSoft\n",
+            encoding="utf-8",
+        )
+        parsed = read_format3_directory(logic_dir)
+        self.assertEqual(parsed["modType"], "logic")
+        logic_ini = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=True)
+        logic_ini.optionxform = str
+        logic_ini.read(logic_dir / "mod.ini", encoding="utf-8")
+        self.assertIn("ClothProfileSoft", author_format3.read_controls_ini(logic_dir, logic_ini)["program_source"])
+
+        # SourceSlots rejected on standalone type=effect Mod
+        fx_dir = self.root / "fx-sourceslots"
+        fx_dir.mkdir()
+        (fx_dir / "mod.ini").write_text(
+            "[Mod]\nformat=3\nid=BadFx\ntype=effect\ncontrols=ini\nscript_version=2\n\n"
+            "[SourceSlotsMain]\nscope=visible\n"
+            "binding.0.mesh.path=assets/a.fbx\nbinding.0.mesh.asset=A\n"
+            "binding.0.material.path=assets/a.mat\nbinding.0.material.asset=Mat\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "SourceSlots"):
+            read_format3_directory(fx_dir)
+
+        # Sampled material fan-out: two rules driven by one animation.sampled($channel)
+        fanout = self.root / "fanout"
+        fanout.mkdir()
+        clip = dict(id="GlowPulse", label="GlowPulse", duration=1, speed=1, loop=False, autoplay=False,
+                    targets=[dict(material="MaterialA", variable="$glow", property="_Glow",
+                                  kind="FLOAT", component=0, samples=[0.0, 1.0])])
+        ini = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=True)
+        ini.optionxform = str
+        ini["Mod"] = dict(format="3", id="Fanout", controls="ini", script_version="2")
+        ini["MaterialA"] = dict(path="materials/a.effres")
+        ini["MaterialB"] = dict(path="materials/b.effres")
+        state = author_format3._controls_resource("Fanout", [], [], [clip], [], return_state=True)
+        author_format3._write_controls_ini(fanout, ini, state, {})
+        ini["RuleSampleB"] = dict(target="MaterialB", when="animation.sampled($glow)",
+                                  do="target.float._Glow = $glow")
+        author_format3._write_ini(fanout, ini)
+        restored = author_format3.read_controls_ini(fanout, ini)
+        tracks = list(restored["material_tracks"].values())
+        self.assertEqual(len(tracks), 2)
+        self.assertEqual({t["material"] for t in tracks}, {"MaterialA", "MaterialB"})
+        self.assertEqual({t.get("sample_variable") for t in tracks}, {"$glow"})
+
+    def test_face_rules_round_trip_in_logic_and_mod_manifests(self):
+        control_program = importlib.import_module(CORE_NAME + ".control_program")
+        logic_dir = self.root / "face-logic"
+        logic_dir.mkdir()
+        source = (
+            "[Mod]\nformat=3\nid=FaceLogic\ntype=logic\ncontrols=ini\nscript_version=2\n\n"
+            "[ParameterSmile]\nvariable=$smile\ntype=float\ndefault=0.6\nmin=0\nmax=1\npublic=true\n\n"
+            "[RuleSmile]\nscope=global\ntarget=game.character.face\nmatch=endminf, chen\n"
+            "mode=override\npriority=10\nwhen=$smile > 0\ndo=target.face.eye_happy_m_ctrl = $smile\n\n"
+            "[RulePreset]\nscope=global\ntarget=game.character.face\nmatch=*\n"
+            "mode=replace\npriority=20\ndo=expression emotion_happy_01 0.9\n"
+        )
+        (logic_dir / "mod.ini").write_text(source, encoding="utf-8")
+        meta = read_format3_directory(logic_dir)
+        self.assertEqual(meta["modType"], "logic")
+        described = control_program.describe(source)
+        self.assertEqual(len(described.get("face_rules", [])), 2)
+        by_id = {row["id"]: row for row in described["face_rules"]}
+        self.assertEqual(by_id["RuleSmile"]["control"], "eye_happy_m_ctrl")
+        self.assertEqual(by_id["RuleSmile"]["mode"], "override")
+        self.assertEqual(by_id["RuleSmile"]["characters"], ["endminf", "chen"])
+        self.assertEqual(by_id["RulePreset"]["expression"], "emotion_happy_01")
+        self.assertEqual(by_id["RulePreset"]["mode"], "replace")
+        self.assertTrue(by_id["RulePreset"]["global"])
 
 
 class LogicalMeshRouteTests(unittest.TestCase):

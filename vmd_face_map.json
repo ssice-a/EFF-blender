@@ -1,0 +1,672 @@
+{
+  "format": "EFF_VMD_FACE_MAP/1",
+  "version": 1,
+  "description": "Data-driven VMD morph to Endfield native SkeletalMorph control lookup table. Every primary target is verified present across standard Endfield character Avatars (endminf, mifu, sweetpie). Authors may supply an additional JSON file with the same schema to override or extend entries.",
+  "mappings": {
+    "あ": {
+      "targets": [
+        {"control": "mouth_a_normal_ctrl", "scale": 1.0}
+      ]
+    },
+    "あ大": {
+      "targets": [
+        {"control": "mouth_surprised_l_a_ctrl", "scale": 1.0, "fallbacks": ["mouth_a_surprised_ctrl", "mouth_a_normal_ctrl"]}
+      ]
+    },
+    "い": {
+      "targets": [
+        {"control": "mouth_i_normal_ctrl", "scale": 1.0}
+      ]
+    },
+    "う": {
+      "targets": [
+        {"control": "mouth_u_normal_ctrl", "scale": 1.0}
+      ]
+    },
+    "え": {
+      "targets": [
+        {"control": "mouth_e_normal_ctrl", "scale": 1.0}
+      ]
+    },
+    "お": {
+      "targets": [
+        {"control": "mouth_o_normal_ctrl", "scale": 1.0}
+      ]
+    },
+    "ん": {
+      "targets": [
+        {"control": "mouth_bizui_a_M_ctrl", "scale": 1.0, "fallbacks": ["mouth_thinkclosemouths_a_ctrl"]}
+      ]
+    },
+    "ワ": {
+      "targets": [
+        {"control": "mouth_a_happy_ctrl", "scale": 1.0, "fallbacks": ["mouth_laugh_a_ctrl", "mouth_a_normal_ctrl"]}
+      ]
+    },
+    "にやり": {
+      "targets": [
+        {"control": "mouth_happy_m_ctrl", "scale": 1.0, "fallbacks": ["mouth_happy_s_ctrl", "mouth_happy_l_ctrl"]}
+      ]
+    },
+    "大口笑い": {
+      "targets": [
+        {"control": "mouth_laugh_a_ctrl", "scale": 1.0, "fallbacks": ["mouth_happy_l_ctrl", "mouth_a_happy_ctrl"]}
+      ]
+    },
+    "口角下げ": {
+      "targets": [
+        {"control": "mouth_sad_m_ctrl", "scale": 1.0, "fallbacks": ["mouth_sad_s_ctrl", "mouth_angry_s_ctrl"]}
+      ]
+    },
+    "▲": {
+      "targets": [
+        {"control": "mouth_surprised_s_a_ctrl", "scale": 1.0, "fallbacks": ["mouth_a_surprised_ctrl", "mouth_a_normal_ctrl"]}
+      ]
+    },
+    "ぺろっ": {
+      "targets": [
+        {"control": "mouth_a_happy_ctrl", "scale": 0.75, "fallbacks": ["mouth_a_normal_ctrl"]}
+      ]
+    },
+    "いやぁ": {
+      "targets": [
+        {"control": "mouth_pain_a_ctrl", "scale": 1.0, "fallbacks": ["mouth_sad_m_ctrl"]},
+        {"control": "eye_pain_a_L_ctrl", "scale": 0.65, "fallbacks": ["eye_sad_m_L_ctrl"]},
+        {"control": "eye_pain_a_R_ctrl", "scale": 0.65, "fallbacks": ["eye_sad_m_R_ctrl"]}
+      ]
+    },
+    "口小": {
+      "targets": [
+        {"control": "mouth_scale_d_M_ctrl", "scale": 1.0}
+      ]
+    },
+    "口大": {
+      "targets": [
+        {"control": "mouth_scale_u_M_ctrl", "scale": 1.0}
+      ]
+    },
+    "口上": {
+      "targets": [
+        {"control": "mouth_offset_u_ctrl", "scale": 1.0}
+      ]
+    },
+    "口下": {
+      "targets": [
+        {"control": "mouth_offset_d_ctrl", "scale": 1.0}
+      ]
+    },
+    "口左": {
+      "targets": [
+        {"control": "mouth_offset_l_ctrl", "scale": 1.0}
+      ]
+    },
+    "口右": {
+      "targets": [
+        {"control": "mouth_offset_r_ctrl", "scale": 1.0}
+      ]
+    },
+    "まばたき": {
+      "targets": [
+        {"control": "eye_thinkcloseeyes_a_L_ctrl", "scale": 1.0},
+        {"control": "eye_thinkcloseeyes_a_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "ウィンク": {
+      "targets": [
+        {"control": "eye_thinkcloseeyes_a_L_ctrl", "scale": 1.0}
+      ]
+    },
+    "ウィンク右": {
+      "targets": [
+        {"control": "eye_thinkcloseeyes_a_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "笑い": {
+      "targets": [
+        {"control": "eye_happy_m_L_ctrl", "scale": 1.0, "fallbacks": ["eye_happysquint_a_L_ctrl", "eye_happy_s_L_ctrl"]},
+        {"control": "eye_happy_m_R_ctrl", "scale": 1.0, "fallbacks": ["eye_happysquint_a_R_ctrl", "eye_happy_s_R_ctrl"]}
+      ]
+    },
+    "笑い左": {
+      "targets": [
+        {"control": "eye_happy_m_L_ctrl", "scale": 1.0, "fallbacks": ["eye_happysquint_a_L_ctrl", "eye_happy_s_L_ctrl"]}
+      ]
+    },
+    "笑い右": {
+      "targets": [
+        {"control": "eye_happy_m_R_ctrl", "scale": 1.0, "fallbacks": ["eye_happysquint_a_R_ctrl", "eye_happy_s_R_ctrl"]}
+      ]
+    },
+    "なごみ": {
+      "targets": [
+        {"control": "eye_favour_a_L_ctrl", "scale": 1.0, "fallbacks": ["eye_happy_s_L_ctrl"]},
+        {"control": "eye_favour_a_R_ctrl", "scale": 1.0, "fallbacks": ["eye_happy_s_R_ctrl"]}
+      ]
+    },
+    "はぅ": {
+      "targets": [
+        {"control": "eye_pain_a_L_ctrl", "scale": 1.0, "fallbacks": ["eye_thinkcloseeyes_a_L_ctrl"]},
+        {"control": "eye_pain_a_R_ctrl", "scale": 1.0, "fallbacks": ["eye_thinkcloseeyes_a_R_ctrl"]}
+      ]
+    },
+    "ふしめ": {
+      "targets": [
+        {"control": "eye_thinkcloseeyes_a_L_ctrl", "scale": 0.55},
+        {"control": "eye_thinkcloseeyes_a_R_ctrl", "scale": 0.55}
+      ]
+    },
+    "じと目": {
+      "targets": [
+        {"control": "eye_despise_a_L_ctrl", "scale": 1.0, "fallbacks": ["eye_serious_a_L_ctrl", "eye_attack_a_L_ctrl"]},
+        {"control": "eye_despise_a_R_ctrl", "scale": 1.0, "fallbacks": ["eye_serious_a_R_ctrl", "eye_attack_a_R_ctrl"]}
+      ]
+    },
+    "びっくり": {
+      "targets": [
+        {"control": "eye_surprised_l_L_ctrl", "scale": 1.0, "fallbacks": ["eye_surprised_s_L_ctrl"]},
+        {"control": "eye_surprised_l_R_ctrl", "scale": 1.0, "fallbacks": ["eye_surprised_s_R_ctrl"]}
+      ]
+    },
+    "悲しい": {
+      "targets": [
+        {"control": "eye_sad_m_L_ctrl", "scale": 1.0, "fallbacks": ["eye_worried_a_L_ctrl", "eye_sad_s_L_ctrl"]},
+        {"control": "eye_sad_m_R_ctrl", "scale": 1.0, "fallbacks": ["eye_worried_a_R_ctrl", "eye_sad_s_R_ctrl"]}
+      ]
+    },
+    "たれ目": {
+      "targets": [
+        {"control": "eye_sad_s_L_ctrl", "scale": 1.0, "fallbacks": ["eye_shy_a_L_ctrl"]},
+        {"control": "eye_sad_s_R_ctrl", "scale": 1.0, "fallbacks": ["eye_shy_a_R_ctrl"]}
+      ]
+    },
+    "つり目": {
+      "targets": [
+        {"control": "eye_serious_a_L_ctrl", "scale": 1.0, "fallbacks": ["eye_angry_s_L_ctrl"]},
+        {"control": "eye_serious_a_R_ctrl", "scale": 1.0, "fallbacks": ["eye_angry_s_R_ctrl"]}
+      ]
+    },
+    "照れ": {
+      "targets": [
+        {"control": "eye_shy_a_L_ctrl", "scale": 0.7, "fallbacks": ["eye_favour_a_L_ctrl"]},
+        {"control": "eye_shy_a_R_ctrl", "scale": 0.7, "fallbacks": ["eye_favour_a_R_ctrl"]},
+        {"control": "brow_shy_a_L_ctrl", "scale": 0.7, "fallbacks": ["brow_worried_a_L_ctrl"]},
+        {"control": "brow_shy_a_R_ctrl", "scale": 0.7, "fallbacks": ["brow_worried_a_R_ctrl"]}
+      ]
+    },
+    "瞳小": {
+      "targets": [
+        {"control": "eye_scale_d_L_ctrl", "scale": 1.0},
+        {"control": "eye_scale_d_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "瞳大": {
+      "targets": [
+        {"control": "eye_scale_u_L_ctrl", "scale": 1.0},
+        {"control": "eye_scale_u_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "瞳上": {
+      "targets": [
+        {"control": "eye_offset_u_L_ctrl", "scale": 1.0},
+        {"control": "eye_offset_u_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "瞳下": {
+      "targets": [
+        {"control": "eye_offset_d_L_ctrl", "scale": 1.0},
+        {"control": "eye_offset_d_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "瞳左": {
+      "targets": [
+        {"control": "eye_offset_l_L_ctrl", "scale": 1.0},
+        {"control": "eye_offset_l_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "瞳右": {
+      "targets": [
+        {"control": "eye_offset_r_L_ctrl", "scale": 1.0},
+        {"control": "eye_offset_r_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "下瞼上げ": {
+      "targets": [
+        {"control": "eye_lowereyelid_a_L_ctrl", "scale": 1.0},
+        {"control": "eye_lowereyelid_a_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "恐れ": {
+      "targets": [
+        {"control": "eye_afraid_l_L_ctrl", "scale": 1.0, "fallbacks": ["eye_afraid_s_L_ctrl"]},
+        {"control": "eye_afraid_l_R_ctrl", "scale": 1.0, "fallbacks": ["eye_afraid_s_R_ctrl"]},
+        {"control": "brow_afraid_l_L_ctrl", "scale": 1.0, "fallbacks": ["brow_afraid_s_L_ctrl"]},
+        {"control": "brow_afraid_l_R_ctrl", "scale": 1.0, "fallbacks": ["brow_afraid_s_R_ctrl"]}
+      ]
+    },
+    "ツンデレ": {
+      "targets": [
+        {"control": "eye_tsundere_a_L_ctrl", "scale": 1.0},
+        {"control": "eye_tsundere_a_R_ctrl", "scale": 1.0},
+        {"control": "brow_tsundere_a_L_ctrl", "scale": 1.0},
+        {"control": "brow_tsundere_a_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "上": {
+      "targets": [
+        {"control": "brow_offset_u_L_ctrl", "scale": 1.0},
+        {"control": "brow_offset_u_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "上左": {
+      "targets": [
+        {"control": "brow_offset_u_L_ctrl", "scale": 1.0}
+      ]
+    },
+    "上右": {
+      "targets": [
+        {"control": "brow_offset_u_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "下": {
+      "targets": [
+        {"control": "brow_offset_d_L_ctrl", "scale": 1.0},
+        {"control": "brow_offset_d_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "下左": {
+      "targets": [
+        {"control": "brow_offset_d_L_ctrl", "scale": 1.0}
+      ]
+    },
+    "下右": {
+      "targets": [
+        {"control": "brow_offset_d_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "困る": {
+      "targets": [
+        {"control": "brow_worried_a_L_ctrl", "scale": 1.0, "fallbacks": ["brow_sad_m_L_ctrl"]},
+        {"control": "brow_worried_a_R_ctrl", "scale": 1.0, "fallbacks": ["brow_sad_m_R_ctrl"]}
+      ]
+    },
+    "困る左": {
+      "targets": [
+        {"control": "brow_worried_a_L_ctrl", "scale": 1.0, "fallbacks": ["brow_sad_m_L_ctrl"]}
+      ]
+    },
+    "困る右": {
+      "targets": [
+        {"control": "brow_worried_a_R_ctrl", "scale": 1.0, "fallbacks": ["brow_sad_m_R_ctrl"]}
+      ]
+    },
+    "怒り": {
+      "targets": [
+        {"control": "brow_angry_m_L_ctrl", "scale": 1.0, "fallbacks": ["brow_attack_a_L_ctrl"]},
+        {"control": "brow_angry_m_R_ctrl", "scale": 1.0, "fallbacks": ["brow_attack_a_R_ctrl"]}
+      ]
+    },
+    "怒り左": {
+      "targets": [
+        {"control": "brow_angry_m_L_ctrl", "scale": 1.0, "fallbacks": ["brow_attack_a_L_ctrl"]}
+      ]
+    },
+    "怒り右": {
+      "targets": [
+        {"control": "brow_angry_m_R_ctrl", "scale": 1.0, "fallbacks": ["brow_attack_a_R_ctrl"]}
+      ]
+    },
+    "真面目": {
+      "targets": [
+        {"control": "brow_serious_a_L_ctrl", "scale": 1.0, "fallbacks": ["brow_attack_a_L_ctrl"]},
+        {"control": "brow_serious_a_R_ctrl", "scale": 1.0, "fallbacks": ["brow_attack_a_R_ctrl"]}
+      ]
+    },
+    "真面目左": {
+      "targets": [
+        {"control": "brow_serious_a_L_ctrl", "scale": 1.0, "fallbacks": ["brow_attack_a_L_ctrl"]}
+      ]
+    },
+    "真面目右": {
+      "targets": [
+        {"control": "brow_serious_a_R_ctrl", "scale": 1.0, "fallbacks": ["brow_attack_a_R_ctrl"]}
+      ]
+    },
+    "にこり": {
+      "targets": [
+        {"control": "brow_happy_m_L_ctrl", "scale": 1.0, "fallbacks": ["brow_happy_s_L_ctrl"]},
+        {"control": "brow_happy_m_R_ctrl", "scale": 1.0, "fallbacks": ["brow_happy_s_R_ctrl"]}
+      ]
+    },
+    "にこり左": {
+      "targets": [
+        {"control": "brow_happy_m_L_ctrl", "scale": 1.0, "fallbacks": ["brow_happy_s_L_ctrl"]}
+      ]
+    },
+    "にこり右": {
+      "targets": [
+        {"control": "brow_happy_m_R_ctrl", "scale": 1.0, "fallbacks": ["brow_happy_s_R_ctrl"]}
+      ]
+    },
+    "眉寄せ": {
+      "targets": [
+        {"control": "brow_offset_r_L_ctrl", "scale": 1.0},
+        {"control": "brow_offset_l_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "眉開き": {
+      "targets": [
+        {"control": "brow_offset_l_L_ctrl", "scale": 1.0},
+        {"control": "brow_offset_r_R_ctrl", "scale": 1.0}
+      ]
+    },
+    "疑問": {
+      "targets": [
+        {"control": "brow_puzzle_a_L_ctrl", "scale": 1.0},
+        {"control": "brow_puzzle_a_R_ctrl", "scale": 1.0}
+      ]
+    }
+  },
+  "aliases": {
+    "あ2": "あ",
+    "あー": "あ",
+    "Ah": "あ",
+    "A": "あ",
+    "Open mouth": "あ",
+    "口": "あ",
+    "あんぐり": "あ大",
+    "大口": "あ大",
+    "Wide mouth": "あ大",
+    "Aha": "あ大",
+    "いー": "い",
+    "I": "い",
+    "Clench Teeth": "い",
+    "にっ": "い",
+    "歯見せ": "い",
+    "う2": "う",
+    "うー": "う",
+    "U": "う",
+    "Narrow mouth": "う",
+    "口すぼめ": "う",
+    "え2": "え",
+    "えー": "え",
+    "Eh": "え",
+    "Eeh": "え",
+    "E": "え",
+    "お2": "お",
+    "お-": "お",
+    "おー": "お",
+    "Oh": "お",
+    "O": "お",
+    "□": "お",
+    "口閉じ": "ん",
+    "んー": "ん",
+    "閉口": "ん",
+    "わ": "ワ",
+    "わっ": "ワ",
+    "わーい": "ワ",
+    "わーい2": "ワ",
+    "わーい3": "ワ",
+    "わぁ": "ワ",
+    "笑う": "ワ",
+    "Hah": "ワ",
+    "にやり2": "にやり",
+    "ニヤリ": "にやり",
+    "ニヤッ": "にやり",
+    "口角上げ": "にやり",
+    "Smile": "にやり",
+    "微笑": "にやり",
+    "微笑み": "にやり",
+    "にこ": "にやり",
+    "にこっ": "にやり",
+    "んふ": "にやり",
+    "∧": "にやり",
+    "への字": "口角下げ",
+    "へ": "口角下げ",
+    "むー": "口角下げ",
+    "むぅ": "口角下げ",
+    "むっ": "口角下げ",
+    "不満": "口角下げ",
+    "不機嫌": "口角下げ",
+    "ω": "口角下げ",
+    "はんっ!": "▲",
+    "はっ": "▲",
+    "あわわ": "▲",
+    "ぺろ": "ぺろっ",
+    "舌": "ぺろっ",
+    "べろ": "ぺろっ",
+    "べろちゅ": "ぺろっ",
+    "舌出し": "ぺろっ",
+    "いや": "いやぁ",
+    "あぅ": "いやぁ",
+    "うぅ": "いやぁ",
+    "口狭": "口小",
+    "すぼめ": "口小",
+    "口広": "口大",
+    "まばたき2": "まばたき",
+    "まばたき3": "まばたき",
+    "両目閉じ": "まばたき",
+    "目閉じ": "まばたき",
+    "Blink": "まばたき",
+    "Close eyes": "まばたき",
+    "ウィンク2": "ウィンク",
+    "ウインク": "ウィンク",
+    "ウインク2": "ウィンク",
+    "左目閉じ": "ウィンク",
+    "ウィンク左": "ウィンク",
+    "ウィンク2左": "ウィンク",
+    "Wink": "ウィンク",
+    "Wink L": "ウィンク",
+    "Wink 2": "ウィンク",
+    "ウィンク2右": "ウィンク右",
+    "ウインク右": "ウィンク右",
+    "ウインク2右": "ウィンク右",
+    "右目閉じ": "ウィンク右",
+    "Wink R": "ウィンク右",
+    "Wink 2 R": "ウィンク右",
+    "笑い2": "笑い",
+    "にっこり": "笑い",
+    "笑み": "笑い",
+    "にっこり目": "笑い",
+    "Happy eyes": "笑い",
+    "Joy": "笑い",
+    "なごみ目": "なごみ",
+    "穏やか": "なごみ",
+    "Tender Look": "なごみ",
+    "ハート目": "なごみ",
+    "はう": "はぅ",
+    "><": "はぅ",
+    "きゅっ": "はぅ",
+    "ぎゅっ": "はぅ",
+    "痛": "はぅ",
+    "痛い": "はぅ",
+    "伏し目": "ふしめ",
+    "半目": "ふしめ",
+    "うつ瞳": "ふしめ",
+    "Fuck me eyes": "ふしめ",
+    "ジト目": "じと目",
+    "じーっ": "じと目",
+    "ジト": "じと目",
+    "睨み": "じと目",
+    "にらみ": "じと目",
+    "驚き": "びっくり",
+    "見開き": "びっくり",
+    "目見開き": "びっくり",
+    "なぬ!": "びっくり",
+    "Shocked Look": "びっくり",
+    "Surprised": "びっくり",
+    "悲しみ": "悲しい",
+    "落ち込み": "悲しい",
+    "泣き": "悲しい",
+    "泣きべそ": "悲しい",
+    "うるうる": "悲しい",
+    "涙目": "悲しい",
+    "Sad": "悲しい",
+    "タレ目": "たれ目",
+    "垂れ目": "たれ目",
+    "ツリ目": "つり目",
+    "釣り目": "つり目",
+    "キリッ": "つり目",
+    "恥じらい": "照れ",
+    "恥ずかしい": "照れ",
+    "Shy": "照れ",
+    "Blush": "照れ",
+    "赤面": "照れ",
+    "頬染め": "照れ",
+    "Shaded Face": "照れ",
+    "瞳縮小": "瞳小",
+    "小瞳孔": "瞳小",
+    "瞳拡大": "瞳大",
+    "大瞳孔": "瞳大",
+    "目上": "瞳上",
+    "目下": "瞳下",
+    "目左": "瞳左",
+    "目右": "瞳右",
+    "下まぶた上げ": "下瞼上げ",
+    "下まぶた": "下瞼上げ",
+    "恐怖": "恐れ",
+    "怖がり": "恐れ",
+    "怯え": "恐れ",
+    "Scared": "恐れ",
+    "眉上げ": "上",
+    "眉上": "上",
+    "上げ眉": "上",
+    "Brow Up": "上",
+    "眉上げ左": "上左",
+    "左眉上": "上左",
+    "眉上げ右": "上右",
+    "右眉上": "上右",
+    "眉下げ": "下",
+    "眉下": "下",
+    "下げ眉": "下",
+    "前": "下",
+    "Brow Down": "下",
+    "眉下げ左": "下左",
+    "左眉下": "下左",
+    "前左": "下左",
+    "眉下げ右": "下右",
+    "右眉下": "下右",
+    "前右": "下右",
+    "困り": "困る",
+    "困り眉": "困る",
+    "ハの字": "困る",
+    "Worried": "困る",
+    "Nervous": "困る",
+    "Troubled": "困る",
+    "怒り眉": "怒り",
+    "怒": "怒り",
+    "Angry": "怒り",
+    "Angry brow": "怒り",
+    "まじめ": "真面目",
+    "真剣": "真面目",
+    "Serious": "真面目",
+    "にこり眉": "にこり",
+    "笑い眉": "にこり",
+    "Happy brow": "にこり",
+    "眉内": "眉寄せ",
+    "眉外": "眉開き",
+    "困惑": "疑問"
+  },
+  "catalog": {
+    "eye": [
+      "eye_thinkcloseeyes_a_L_ctrl", "eye_thinkcloseeyes_a_R_ctrl",
+      "eye_happy_s_L_ctrl", "eye_happy_s_R_ctrl",
+      "eye_happy_m_L_ctrl", "eye_happy_m_R_ctrl",
+      "eye_happy_l_L_ctrl", "eye_happy_l_R_ctrl",
+      "eye_happysquint_a_L_ctrl", "eye_happysquint_a_R_ctrl",
+      "eye_laugh_a_L_ctrl", "eye_laugh_a_R_ctrl",
+      "eye_favour_a_L_ctrl", "eye_favour_a_R_ctrl",
+      "eye_shy_a_L_ctrl", "eye_shy_a_R_ctrl",
+      "eye_sad_s_L_ctrl", "eye_sad_s_R_ctrl",
+      "eye_sad_m_L_ctrl", "eye_sad_m_R_ctrl",
+      "eye_sad_l_L_ctrl", "eye_sad_l_R_ctrl",
+      "eye_worried_a_L_ctrl", "eye_worried_a_R_ctrl",
+      "eye_pain_a_L_ctrl", "eye_pain_a_R_ctrl",
+      "eye_afraid_s_L_ctrl", "eye_afraid_s_R_ctrl",
+      "eye_afraid_l_L_ctrl", "eye_afraid_l_R_ctrl",
+      "eye_surprised_s_L_ctrl", "eye_surprised_s_R_ctrl",
+      "eye_surprised_l_L_ctrl", "eye_surprised_l_R_ctrl",
+      "eye_angry_s_L_ctrl", "eye_angry_s_R_ctrl",
+      "eye_angry_m_L_ctrl", "eye_angry_m_R_ctrl",
+      "eye_angry_l_L_ctrl", "eye_angry_l_R_ctrl",
+      "eye_serious_a_L_ctrl", "eye_serious_a_R_ctrl",
+      "eye_attack_a_L_ctrl", "eye_attack_a_R_ctrl",
+      "eye_attack_b_L_ctrl", "eye_attack_b_R_ctrl",
+      "eye_despise_a_L_ctrl", "eye_despise_a_R_ctrl",
+      "eye_disdain_a_L_ctrl", "eye_disdain_a_R_ctrl",
+      "eye_contempt_a_L_ctrl", "eye_contempt_a_R_ctrl",
+      "eye_tsundere_a_L_ctrl", "eye_tsundere_a_R_ctrl",
+      "eye_puzzle_a_L_ctrl", "eye_puzzle_a_R_ctrl",
+      "eye_confidence_a_L_ctrl", "eye_confidence_a_R_ctrl",
+      "eye_lowereyelid_a_L_ctrl", "eye_lowereyelid_a_R_ctrl",
+      "eye_scale_d_L_ctrl", "eye_scale_d_R_ctrl",
+      "eye_scale_u_L_ctrl", "eye_scale_u_R_ctrl",
+      "eye_offset_u_L_ctrl", "eye_offset_u_R_ctrl",
+      "eye_offset_d_L_ctrl", "eye_offset_d_R_ctrl",
+      "eye_offset_l_L_ctrl", "eye_offset_l_R_ctrl",
+      "eye_offset_r_L_ctrl", "eye_offset_r_R_ctrl"
+    ],
+    "brow": [
+      "brow_offset_u_L_ctrl", "brow_offset_u_R_ctrl",
+      "brow_offset_d_L_ctrl", "brow_offset_d_R_ctrl",
+      "brow_offset_l_L_ctrl", "brow_offset_l_R_ctrl",
+      "brow_offset_r_L_ctrl", "brow_offset_r_R_ctrl",
+      "brow_happy_s_L_ctrl", "brow_happy_s_R_ctrl",
+      "brow_happy_m_L_ctrl", "brow_happy_m_R_ctrl",
+      "brow_happy_l_L_ctrl", "brow_happy_l_R_ctrl",
+      "brow_happysquint_a_L_ctrl", "brow_happysquint_a_R_ctrl",
+      "brow_laugh_a_L_ctrl", "brow_laugh_a_R_ctrl",
+      "brow_favour_a_L_ctrl", "brow_favour_a_R_ctrl",
+      "brow_shy_a_L_ctrl", "brow_shy_a_R_ctrl",
+      "brow_sad_s_L_ctrl", "brow_sad_s_R_ctrl",
+      "brow_sad_m_L_ctrl", "brow_sad_m_R_ctrl",
+      "brow_sad_l_L_ctrl", "brow_sad_l_R_ctrl",
+      "brow_worried_a_L_ctrl", "brow_worried_a_R_ctrl",
+      "brow_pain_a_L_ctrl", "brow_pain_a_R_ctrl",
+      "brow_afraid_s_L_ctrl", "brow_afraid_s_R_ctrl",
+      "brow_afraid_l_L_ctrl", "brow_afraid_l_R_ctrl",
+      "brow_surprised_s_L_ctrl", "brow_surprised_s_R_ctrl",
+      "brow_surprised_l_L_ctrl", "brow_surprised_l_R_ctrl",
+      "brow_angry_s_L_ctrl", "brow_angry_s_R_ctrl",
+      "brow_angry_m_L_ctrl", "brow_angry_m_R_ctrl",
+      "brow_angry_l_L_ctrl", "brow_angry_l_R_ctrl",
+      "brow_serious_a_L_ctrl", "brow_serious_a_R_ctrl",
+      "brow_attack_a_L_ctrl", "brow_attack_a_R_ctrl",
+      "brow_attack_b_L_ctrl", "brow_attack_b_R_ctrl",
+      "brow_despise_a_L_ctrl", "brow_despise_a_R_ctrl",
+      "brow_disdain_a_L_ctrl", "brow_disdain_a_R_ctrl",
+      "brow_contempt_a_L_ctrl", "brow_contempt_a_R_ctrl",
+      "brow_tsundere_a_L_ctrl", "brow_tsundere_a_R_ctrl",
+      "brow_puzzle_a_L_ctrl", "brow_puzzle_a_R_ctrl",
+      "brow_confidence_a_L_ctrl", "brow_confidence_a_R_ctrl",
+      "brow_thinkcloseeyes_a_L_ctrl", "brow_thinkcloseeyes_a_R_ctrl"
+    ],
+    "mouth": [
+      "mouth_a_normal_ctrl", "mouth_i_normal_ctrl", "mouth_u_normal_ctrl",
+      "mouth_e_normal_ctrl", "mouth_o_normal_ctrl",
+      "mouth_a_happy_ctrl", "mouth_i_happy_ctrl", "mouth_u_happy_ctrl",
+      "mouth_e_happy_ctrl", "mouth_o_happy_ctrl",
+      "mouth_a_sad_ctrl", "mouth_i_sad_ctrl", "mouth_u_sad_ctrl",
+      "mouth_e_sad_ctrl", "mouth_o_sad_ctrl",
+      "mouth_a_angry_ctrl", "mouth_i_angry_ctrl", "mouth_u_angry_ctrl",
+      "mouth_e_angry_ctrl", "mouth_o_angry_ctrl",
+      "mouth_a_surprised_ctrl", "mouth_i_surprised_ctrl", "mouth_u_surprised_ctrl",
+      "mouth_e_surprised_ctrl", "mouth_o_surprised_ctrl",
+      "mouth_happy_s_ctrl", "mouth_happy_m_ctrl", "mouth_happy_l_ctrl",
+      "mouth_happysquint_a_ctrl", "mouth_laugh_a_ctrl", "mouth_favour_a_ctrl",
+      "mouth_shy_a_ctrl", "mouth_tsundere_a_ctrl", "mouth_confidence_a_ctrl",
+      "mouth_sad_s_ctrl", "mouth_sad_m_ctrl", "mouth_sad_l_ctrl",
+      "mouth_worried_a_ctrl", "mouth_pain_a_ctrl",
+      "mouth_afraid_s_ctrl", "mouth_afraid_l_ctrl",
+      "mouth_surprised_s_a_ctrl", "mouth_surprised_s_b_ctrl",
+      "mouth_surprised_l_a_ctrl", "mouth_surprised_l_b_ctrl",
+      "mouth_angry_s_ctrl", "mouth_angry_m_ctrl", "mouth_angry_l_ctrl",
+      "mouth_serious_a_ctrl", "mouth_attack_a_ctrl", "mouth_attack_b_ctrl",
+      "mouth_despise_a_ctrl", "mouth_disdain_a_ctrl", "mouth_contempt_a_ctrl",
+      "mouth_puzzle_a_ctrl",
+      "mouth_bizui_a_M_ctrl", "mouth_thinkclosemouths_a_ctrl",
+      "mouth_scale_d_M_ctrl", "mouth_scale_u_M_ctrl",
+      "mouth_offset_u_ctrl", "mouth_offset_d_ctrl",
+      "mouth_offset_l_ctrl", "mouth_offset_r_ctrl"
+    ]
+  }
+}

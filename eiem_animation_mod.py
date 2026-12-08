@@ -14,21 +14,28 @@ else:
     import eiem_vmd_retarget
 
 
-def selection(context, addon):
+def selection(context, addon, *, selected=None, active=None, companions=None):
     """Select an animation Mod from armatures and optional effect roots."""
-    selected = list(context.selected_objects)
+    if selected is None:
+        selected = context.selected_objects
+        active = context.view_layer.objects.active
+    selected = list(selected)
     rigs = {obj for obj in selected if obj.type == 'ARMATURE'}
     if not rigs or any(not addon.effect_editor.export_roots([obj])
                        for obj in selected if obj not in rigs):
         return None
     native = {rig for rig in rigs if rig.get('eiem_author_package')
               and any(addon.is_source_bone(bone) for bone in rig.data.bones)}
-    game_rig = next(iter(native)) if len(native) == 1 else context.view_layer.objects.active
+    game_rig = next(iter(native)) if len(native) == 1 else active
     if game_rig not in native:
         raise ValueError('请最后选中 EFF 导入的目标游戏骨架，使它成为活动对象')
     source_package = game_rig['eiem_author_package']
     candidates = []
-    meshes = []
+    meshes = [] if companions is None else list(companions)
+    if any(obj.find_armature() not in rigs for obj in meshes):
+        raise ValueError('列表中的追加网格必须绑定骨架')
+    if any(obj.find_armature() == game_rig for obj in meshes):
+        raise ValueError('动画目标的游戏网格无需加到清单；列表内网格必须绑定追加骨架')
     for obj in context.scene.objects:
         if obj.type != 'MESH' or addon.effect_editor.root_of(obj):
             continue
@@ -37,7 +44,7 @@ def selection(context, addon):
             if (obj.get('eiem_author_package') == source_package and obj.get('eiem_render_section')
                     and obj.data.get('eiem_section')):
                 candidates.append(obj)
-        elif rig in rigs and not obj.hide_render:
+        elif companions is None and rig in rigs and not obj.hide_render:
             meshes.append(obj)
     if not candidates:
         raise ValueError(game_rig.name + ' 缺少同一 EFF 来源的游戏网格')
@@ -96,7 +103,8 @@ class Export:
             result.append(record)
         return result
 
-    def compile(self, addon, meshes, game_rig, records_by_rig, skeleton_ids, include_hotkeys, source_meshes=()):
+    def compile(self, addon, meshes, game_rig, records_by_rig, skeleton_ids, include_hotkeys,
+                source_meshes=(), animation_ids=None):
         model = addon.shape_animation
         meshes = sorted([*meshes, *source_meshes], key=lambda obj: obj.name_full)
         groups = {}
@@ -115,7 +123,7 @@ class Export:
         for identity, (bones, shapes) in sorted(groups.items()):
             members = [*bones.values(), *shapes.values()]
             clip = members[0]
-            if not clip.enabled:
+            if not clip.enabled or (animation_ids is not None and identity not in animation_ids):
                 continue
             settings = model.group_settings(clip)
             if any(model.group_settings(member) != settings for member in members):

@@ -98,7 +98,7 @@ SECTIONS = (
         ("resetSimulationToAnimationPoseWeightThreshold", "低权重阈值", "FLOAT"))),
     ("ADVANCED", "骨骼旋转", (
         ("rotationalInterpolation", "旋转插值", "FLOAT"),
-        ("rootRotation", "根旋转", "FLOAT"))),
+        ("rootRotation", "固定根旋转混合", "FLOAT"))),
     ("ADVANCED", "游戏 LOD", (
         ("clothAnimatorAbilityLODThreshold", "Ability LOD 阈值", "INT"),
         ("clothAnimatorLODThreshold", "Animator LOD 阈值", "INT"),
@@ -327,6 +327,9 @@ def define_property(path, label, kind):
         def set(self, value):
             write_number(self.id_data, path, value)
         args = dict(name=label, get=get, set=set)
+        if path == "rootRotation":
+            args["description"] = (
+                "根据子链方向旋转固定根。0 为跟随动画，较大值会影响该骨骼的蒙皮和其他子骨")
         if kind == "ENUM":
             args["items"] = enum_items(path)
         prop = {"BOOL": BoolProperty, "INT": IntProperty, "ENUM": EnumProperty, "FLOAT": FloatProperty}[kind]
@@ -438,6 +441,8 @@ def capture_parameters(obj, scope="ALL"):
         NATIVE.build_curve_mappings(obj)
     fields = obj.eiem_native_physics.fields
     prefixes = scalar_paths(scope, None if scope == "ALL" else cloth_type(obj))
+    if scope == "PRESET":
+        prefixes.discard(full_path("rootRotation"))
     records, curves = [], {}
     for field in fields:
         path = field.label
@@ -473,7 +478,7 @@ def make_preset_document(obj, name):
     name = str(name).strip()
     AUTHOR.document.require(bool(name), "请填写预设名称")
     return {"format": PRESET_FORMAT, "name": name,
-            "description": "动力与高级模拟参数及曲线；不含碰撞、骨骼、链拓扑或节点尺寸。",
+            "description": "可复用的动力与高级模拟参数及曲线。",
             "sourceChain": obj.eiem_physics.label or obj.name,
             "payload": capture_parameters(obj, "PRESET")}
 
@@ -760,6 +765,11 @@ def paste_to_targets(targets, payload):
         if obj.eiem_physics.kind == "GROUP":
             AUTHOR.ensure_author_native_fields(obj)
         validate_plan(obj, payload)
+    if payload["scope"] == "PRESET":
+        # Earlier project/file presets included rootRotation. It controls the
+        # fixed parent's writeback and depends on the destination's topology.
+        payload = dict(payload, fields=[record for record in payload["fields"]
+                                       if record["path"] != full_path("rootRotation")])
     # Validate all targets first. Operators also provide one Blender Undo step.
     backups = [backup_parameters(obj) for obj in targets]
     try:

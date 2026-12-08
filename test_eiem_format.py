@@ -1,4 +1,5 @@
 import hashlib
+import json
 import struct
 import tempfile
 import unittest
@@ -107,6 +108,33 @@ class FormatTests(unittest.TestCase):
         ])
         values = eiem_format.read_effmat_snapshot(result)
         self.assertEqual(values["texture._BaseMap"], "TextureBody_D_123456789abc")
+
+    def test_material_import_metadata_compresses_and_roundtrips_with_texture_edits(self):
+        snapshot = json.dumps(dict(format='EFF_MATERIAL_IMPORT/1',
+            source='assets/body.mat', value=dict(m_Name='衣服', m_SavedProperties=dict(
+                m_Floats=[dict(first='_Parameter' + str(i), second=0.5) for i in range(100)])),
+            bindings=[dict(field='$.m_Shader', path='assets/body.shader',
+                           previewSource='E:/local/source', resourceIdentity='cab:123')]),
+            ensure_ascii=False, separators=(',', ':'))
+        line = eiem_format.material_import_line(snapshot)
+        self.assertLess(len(line.encode()), len(snapshot.encode()) // 2)
+        author = ('format=EFFMAT\nversion=1\noverrides=true\nsource=assets/body.mat\n'
+                  'float._Parameter0=0.7\ntexture._BaseMap=local\n' + line + '\n').encode()
+        author = eiem_format.bind_effmat_texture_ids(author, [
+            dict(property='_BaseMap', texture='TextureBody')])
+        restored = eiem_format.read_effmat_snapshot(author)
+        self.assertEqual(restored['_native_bindings'], snapshot)
+        self.assertEqual(restored['float._Parameter0'], '0.7')
+        self.assertEqual(restored['texture._BaseMap'], 'TextureBody')
+        legacy = author.decode().replace(line, ';EFF_MATERIAL_IMPORT=' + snapshot).encode()
+        self.assertEqual(eiem_format.read_effmat_snapshot(legacy), restored)
+
+    def test_corrupt_compressed_material_import_metadata_is_rejected(self):
+        header = 'format=EFFMAT\nversion=1\noverrides=true\nsource=assets/body.mat\n'
+        for payload in ('???', 'eA=='):
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, 'import metadata'):
+                eiem_format.read_effmat_snapshot(
+                    (header + ';EFF_MATERIAL_IMPORT_ZLIB=' + payload + '\n').encode())
 
     def test_animestudio_effmat_source_accepts_full_snapshot_without_mod_delta_flag(self):
         source = ("format=EFFMAT\nversion=1\nsource=assets/base/body.mat\nname=Body\n"

@@ -139,6 +139,69 @@ assert addon.set_shape_control_hotkey(
     accessory, shape_control, "F8", "INCREASE") == "F8"
 assert addon.set_shape_control_hotkey(
     accessory, shape_control, "F9", "DECREASE") == "F9"
+
+# Shape key panel exposes independent directional hotkey controls and speed.
+shape_ops, shape_props = [], []
+class _ShapeLayout:
+    def __init__(self):
+        self.operator_context = 'EXEC_DEFAULT'
+        self.use_property_split = False
+        self.use_property_decorate = False
+        self.enabled = True
+    def box(self): return _ShapeLayout()
+    def row(self, align=False): return _ShapeLayout()
+    def column(self, align=False): return _ShapeLayout()
+    def split(self, factor=0.5, align=False): return _ShapeLayout()
+    def separator(self): pass
+    def label(self, **kwargs): pass
+    def prop(self, owner, name, **kwargs):
+        shape_props.append((owner, name))
+    def prop_search(self, owner, name, *args, **kwargs):
+        shape_props.append((owner, name))
+    def operator(self, identifier, **kwargs):
+        op = SimpleNamespace()
+        shape_ops.append((identifier, self.operator_context, kwargs, op))
+        return op
+
+shape_ctx = SimpleNamespace(object=accessory, scene=bpy.context.scene)
+addon.EFF_PT_shape_controls.draw(SimpleNamespace(layout=_ShapeLayout()), shape_ctx)
+record_ops = [entry for entry in shape_ops if entry[0] == "eiem.shape_key_record"]
+assert len(record_ops) == 6  # record + manual + clear for INCREASE and DECREASE
+assert all(entry[1] == "INVOKE_DEFAULT" for entry in record_ops)
+assert any(name == "hotkey_speed" for _, name in shape_props)
+
+# Shape key recorder supports modal wheel/combo capture, manual input, and clear.
+shape_modals, shape_dialogs = [], []
+shape_rec = SimpleNamespace(
+    control_index=0, direction="INCREASE", clear=False, manual=False, key="",
+    _status=lambda ctx, text=None: None,
+    _control=lambda ctx: addon.EFF_OT_shape_key_record._control(shape_rec, ctx),
+    report=lambda level, msg: None,
+)
+shape_rec_ctx = SimpleNamespace(
+    object=accessory, scene=bpy.context.scene,
+    window_manager=SimpleNamespace(
+        modal_handler_add=lambda op: shape_modals.append(op),
+        invoke_props_dialog=lambda op: (shape_dialogs.append(op), {'RUNNING_MODAL'})[1],
+    ),
+)
+assert addon.EFF_OT_shape_key_record.invoke(shape_rec, shape_rec_ctx, None) == {'RUNNING_MODAL'}
+assert shape_modals == [shape_rec]
+assert addon.EFF_OT_shape_key_record.modal(
+    shape_rec, shape_rec_ctx, SimpleNamespace(type="WHEELUPMOUSE", value="PRESS", ctrl=False, shift=False, alt=False)) == {'FINISHED'}
+assert shape_control.hotkey_increase == "WHEELUP"
+shape_rec.manual = True
+assert addon.EFF_OT_shape_key_record.invoke(shape_rec, shape_rec_ctx, None) == {'RUNNING_MODAL'}
+assert shape_rec.key == "WHEELUP" and shape_dialogs == [shape_rec]
+shape_rec.key = "PAD_LB"
+assert addon.EFF_OT_shape_key_record.execute(shape_rec, shape_rec_ctx) == {'FINISHED'}
+assert shape_control.hotkey_increase == "PAD_LB"
+shape_rec.manual = False
+shape_rec.clear = True
+assert addon.EFF_OT_shape_key_record.execute(shape_rec, shape_rec_ctx) == {'FINISHED'}
+assert shape_control.hotkey_increase == ""
+assert addon.set_shape_control_hotkey(
+    accessory, shape_control, "F8", "INCREASE") == "F8"
 top_group = addon.create_switch_group("TopSwitch", "F6", [top])
 acc_group = addon.create_switch_group("AccessorySwitch", "F7", [accessory])
 # Group membership is explicit and independent: the same Mesh can be added to
@@ -199,6 +262,90 @@ addon.delete_switch_group(recorded_group)
 
 # The creation command must arm a modal recorder before creating anything,
 # then forward the captured chord into the confirmation that creates the group.
+modal_handlers = []
+dialog_ops = []
+confirm_calls = []
+statuses = []
+reports = []
+fake_props = SimpleNamespace(is_property_set=lambda name: False)
+recorder = SimpleNamespace(
+    properties=fake_props,
+    group_name="RecordedGroup",
+    key="F6",
+    include_meshes=True,
+    object_names="",
+    confirm=False,
+    manual=False,
+    selected_meshes=addon.EFF_OT_switch_create.selected_meshes,
+    _status=lambda ctx, text=None: statuses.append(text),
+    report=lambda level, msg: reports.append((level, msg)),
+)
+fake_wm = SimpleNamespace(
+    modal_handler_add=lambda op: modal_handlers.append(op),
+    invoke_props_dialog=lambda op: (dialog_ops.append(op), {'RUNNING_MODAL'})[1],
+)
+fake_ctx = SimpleNamespace(window_manager=fake_wm, selected_objects=[obj])
+assert addon.EFF_OT_switch_create.invoke(recorder, fake_ctx, None) == {'RUNNING_MODAL'}
+assert modal_handlers == [recorder]
+assert json.loads(recorder.object_names) == [obj.name]
+assert addon.EFF_OT_switch_create.modal(recorder, fake_ctx, KeyEvent("LEFT_CTRL")) == {'RUNNING_MODAL'}
+assert addon.EFF_OT_switch_create.modal(recorder, fake_ctx, KeyEvent("MOUSEMOVE")) == {'RUNNING_MODAL'}
+saved_bpy = addon.bpy
+try:
+    class _FakeSwitchCreate:
+        def __call__(self, mode, **kwargs):
+            confirm_calls.append((mode, kwargs))
+            return {'RUNNING_MODAL'}
+    fake_ops = SimpleNamespace(eiem=SimpleNamespace(switch_create=_FakeSwitchCreate()))
+    addon.bpy = SimpleNamespace(ops=fake_ops)
+    assert addon.EFF_OT_switch_create.modal(
+        recorder, fake_ctx, KeyEvent("G", ctrl=True)) == {'CANCELLED'}
+    assert confirm_calls == [('INVOKE_DEFAULT', {
+        'confirm': True,
+        'group_name': 'RecordedGroup',
+        'key': 'CTRL+G',
+        'include_meshes': True,
+        'object_names': json.dumps([obj.name], ensure_ascii=False),
+    })]
+    assert addon.EFF_OT_switch_create.modal(
+        recorder, fake_ctx, KeyEvent("ESC")) == {'CANCELLED'}
+finally:
+    addon.bpy = saved_bpy
+
+# Confirm invocation opens the dialog and displays the recorded key with a re-record button.
+recorder.confirm = True
+recorder.properties = SimpleNamespace(is_property_set=lambda name: name == "object_names")
+assert addon.EFF_OT_switch_create.invoke(recorder, fake_ctx, None) == {'RUNNING_MODAL'}
+assert dialog_ops == [recorder]
+
+drawn_props, drawn_labels, drawn_ops = [], [], []
+class _DialogLayout:
+    operator_context = 'EXEC_DEFAULT'
+    def row(self, align=False):
+        return self
+    def prop(self, owner, name, **kwargs):
+        drawn_props.append(name)
+    def label(self, text='', **kwargs):
+        drawn_labels.append(text)
+    def operator(self, identifier, **kwargs):
+        op = SimpleNamespace()
+        drawn_ops.append((identifier, self.operator_context, op))
+        return op
+confirm_view = SimpleNamespace(
+    layout=_DialogLayout(),
+    group_name="RecordedGroup",
+    key="CTRL+G",
+    include_meshes=True,
+    object_names=json.dumps([obj.name]),
+    manual=False,
+)
+addon.EFF_OT_switch_create.draw(confirm_view, bpy.context)
+assert "key" not in drawn_props and "group_name" in drawn_props
+assert any("CTRL+G" in text for text in drawn_labels)
+assert drawn_ops and drawn_ops[0][0] == "eiem.switch_create" and drawn_ops[0][1] == "INVOKE_DEFAULT"
+assert drawn_ops[0][2].confirm is False
+assert drawn_ops[0][2].group_name == "RecordedGroup" and drawn_ops[0][2].object_names == json.dumps([obj.name])
+
 assert bpy.ops.eiem.switch_create(
     "EXEC_DEFAULT", group_name="ConfirmedWithEnteredKey", key="CTRL+G",
     object_names=json.dumps([obj.name])) == {'FINISHED'}
@@ -236,6 +383,127 @@ assert [state.name for state in addon.switch_states(top_group)] == [
     "款式 1", "Other style", "款式 2"]
 assert {state.name: value for state, value in zip(
     addon.switch_states(top_group), addon.switch_state_values(top_group))} == state_values
+
+# Operator-driven UP/DOWN buttons and GRIP drag reorder both update order and active index.
+bpy.context.scene.eiem_switch_active = top_group
+top_group.eiem_switch_state_index = 1
+assert bpy.ops.eiem.switch_state(action="MOVE_UP", state_name="Other style") == {'FINISHED'}
+assert [state.name for state in addon.switch_states(top_group)] == [
+    "Other style", "款式 1", "款式 2"]
+assert top_group.eiem_switch_state_index == 0
+assert bpy.ops.eiem.switch_state(action="MOVE_DOWN", state_name="") == {'FINISHED'}
+assert [state.name for state in addon.switch_states(top_group)] == [
+    "款式 1", "Other style", "款式 2"]
+assert top_group.eiem_switch_state_index == 1
+
+class _DragEvent:
+    def __init__(self, event_type, value="PRESS", mouse_y=200):
+        self.type = event_type
+        self.value = value
+        self.mouse_y = mouse_y
+
+cursor_calls = []
+drag_modals = []
+drag_redraws = []
+drag_statuses = []
+drag_ctx = SimpleNamespace(
+    scene=bpy.context.scene,
+    preferences=SimpleNamespace(system=SimpleNamespace(ui_scale=1.5, pixel_size=1.0)),
+    window=SimpleNamespace(
+        cursor_modal_set=lambda mode: cursor_calls.append(("set", mode)),
+        cursor_modal_restore=lambda: cursor_calls.append(("restore", None)),
+    ),
+    window_manager=SimpleNamespace(modal_handler_add=lambda op: drag_modals.append(op)),
+    workspace=SimpleNamespace(status_text_set=lambda text=None: drag_statuses.append(text)),
+    area=SimpleNamespace(tag_redraw=lambda: drag_redraws.append(True)),
+)
+drag_op = SimpleNamespace(
+    state_name="款式 2",
+    _status=lambda ctx, text=None: addon.EFF_OT_switch_state_drag._status(None, ctx, text),
+    _cleanup=lambda ctx: addon.EFF_OT_switch_state_drag._cleanup(drag_op, ctx),
+    report=lambda level, msg: None,
+)
+# Invoked from a Blender button click (LEFTMOUSE RELEASE): enters grab-move mode,
+# reorders on mouse move / wheel / arrow keys, confirms on LEFTMOUSE PRESS.
+assert addon.EFF_OT_switch_state_drag.invoke(
+    drag_op, drag_ctx, _DragEvent("LEFTMOUSE", "RELEASE", mouse_y=200)) == {'RUNNING_MODAL'}
+assert drag_op._drop_on_release is False
+assert top_group.eiem_switch_state_index == 2
+assert addon._dragging_state_pointer == addon.switch_states(top_group)[2].as_pointer()
+assert cursor_calls[-1] == ("set", "MOVE_Y")
+assert addon.EFF_OT_switch_state_drag.modal(
+    drag_op, drag_ctx, _DragEvent("INBETWEEN_MOUSEMOVE", "NOTHING", mouse_y=235)) == {'RUNNING_MODAL'}
+assert [state.name for state in addon.switch_states(top_group)] == [
+    "款式 1", "款式 2", "Other style"]
+assert top_group.eiem_switch_state_index == 1
+assert addon.EFF_OT_switch_state_drag.modal(
+    drag_op, drag_ctx, _DragEvent("WHEELUPMOUSE", "PRESS", mouse_y=235)) == {'RUNNING_MODAL'}
+assert [state.name for state in addon.switch_states(top_group)] == [
+    "款式 2", "款式 1", "Other style"]
+assert top_group.eiem_switch_state_index == 0
+assert addon.EFF_OT_switch_state_drag.modal(
+    drag_op, drag_ctx, _DragEvent("DOWN_ARROW", "PRESS", mouse_y=235)) == {'RUNNING_MODAL'}
+assert [state.name for state in addon.switch_states(top_group)] == [
+    "款式 1", "款式 2", "Other style"]
+assert addon.EFF_OT_switch_state_drag.modal(
+    drag_op, drag_ctx, _DragEvent("LEFTMOUSE", "PRESS", mouse_y=235)) == {'FINISHED'}
+assert addon._dragging_state_pointer == 0
+assert cursor_calls[-1] == ("restore", None)
+
+# Cancelling with ESC restores original order and active index.
+assert addon.EFF_OT_switch_state_drag.invoke(
+    drag_op, drag_ctx, _DragEvent("LEFTMOUSE", "PRESS", mouse_y=200)) == {'RUNNING_MODAL'}
+assert drag_op._drop_on_release is True
+assert addon.EFF_OT_switch_state_drag.modal(
+    drag_op, drag_ctx, _DragEvent("MOUSEMOVE", "NOTHING", mouse_y=160)) == {'RUNNING_MODAL'}
+assert [state.name for state in addon.switch_states(top_group)] == [
+    "款式 1", "Other style", "款式 2"]
+assert addon.EFF_OT_switch_state_drag.modal(
+    drag_op, drag_ctx, _DragEvent("ESC", "PRESS", mouse_y=160)) == {'CANCELLED'}
+assert [state.name for state in addon.switch_states(top_group)] == [
+    "款式 1", "款式 2", "Other style"]
+assert top_group.eiem_switch_state_index == 1
+assert addon._dragging_state_pointer == 0
+
+# Press-drag-release mode drops on LEFTMOUSE RELEASE.
+assert addon.EFF_OT_switch_state_drag.invoke(
+    drag_op, drag_ctx, _DragEvent("LEFTMOUSE", "PRESS", mouse_y=200)) == {'RUNNING_MODAL'}
+assert addon.EFF_OT_switch_state_drag.modal(
+    drag_op, drag_ctx, _DragEvent("MOUSEMOVE", "NOTHING", mouse_y=160)) == {'RUNNING_MODAL'}
+assert addon.EFF_OT_switch_state_drag.modal(
+    drag_op, drag_ctx, _DragEvent("LEFTMOUSE", "RELEASE", mouse_y=160)) == {'FINISHED'}
+assert [state.name for state in addon.switch_states(top_group)] == [
+    "款式 1", "Other style", "款式 2"]
+assert {state.name: value for state, value in zip(
+    addon.switch_states(top_group), addon.switch_state_values(top_group))} == state_values
+
+# UIList row draws the GRIP handle with INVOKE_DEFAULT and highlights active drag item.
+row_ops = []
+class _ListRow:
+    def __init__(self):
+        self.operator_context = 'EXEC_DEFAULT'
+    def row(self, align=False):
+        return _ListRow()
+    def operator(self, identifier, **kwargs):
+        op = SimpleNamespace()
+        row_ops.append((identifier, self.operator_context, kwargs, op))
+        return op
+    def prop(self, *args, **kwargs):
+        pass
+    def label(self, *args, **kwargs):
+        pass
+
+addon._dragging_state_pointer = variant_state.as_pointer()
+try:
+    addon.EFF_UL_switch_states.draw_item(
+        None, bpy.context, _ListRow(), top_group, variant_state, 0,
+        top_group, "eiem_switch_state_index", 1)
+finally:
+    addon._dragging_state_pointer = 0
+drag_draw = next(entry for entry in row_ops if entry[0] == "eiem.switch_state_drag")
+assert drag_draw[1] == "INVOKE_DEFAULT"
+assert drag_draw[2].get("emboss") is True and drag_draw[2].get("depress") is True
+assert drag_draw[3].state_name == variant_state.name
 
 # Default and preview are distinct. Restoring recovers pre-existing eye state.
 accessory.hide_set(True)

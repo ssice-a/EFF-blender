@@ -141,6 +141,73 @@ def export_payload(selection,snapshot=None):
     ensure_project_source(selection.root,migrate=True)
     edit=synchronize(selection.root)
     return eiem_effect_scope.payload(edit,assets.export_document(selection.root,edit,snapshot),selection.emitters)
+
+
+@dataclass(frozen=True)
+class AttachmentBuild:
+    identity: str
+    bone: str | None
+    payload: dict
+    author_payload: dict
+    author_mounts: dict | None = None
+
+
+def attachment_builds(selection, snapshot=None):
+    from . import eiem_effect_scope as scope
+
+    root = selection.root
+    ensure_project_source(root, migrate=True)
+    edit = synchronize(root)
+    full = assets.export_document(root, edit, snapshot)
+    selected = scope.resolve(edit, selection.emitters) if selection.emitters is not None else None
+    author = scope.payload(edit, full, selected, resolved=True)
+    identity = root['eff_effect_id']
+    legacy = AttachmentBuild(identity, None, author, author)
+    if root.eff_effect.usage != MESH_ATTACHMENT:
+        return [legacy]
+
+    kept = scope.scene_ids(edit, selected) if selected is not None else None
+    overrides = {obj['eff_effect_node']: obj.eff_effect.emitter_bone for obj in root.children_recursive
+                 if obj.get('eff_effect_node') and obj.eff_effect.emitter_bone and
+                 (kept is None or obj['eff_effect_node'] in kept)}
+    if not overrides:
+        return [legacy]
+
+    nodes = edit.state['catalog']['hierarchy']
+    bones = {obj['eff_effect_node']: preview.mount_bone(root, obj) for obj in objects(root)
+             if obj.get('eff_effect_node')}
+    default = root.eff_effect.bone
+    groups = {}
+    for node in nodes:
+        node_id = node['identity']
+        if selected is not None and node_id not in selected:
+            continue
+        # Empty ancestors supply placement and can be retained in several builds.
+        # Nodes with a visible component belong to exactly one mount.
+        if not any(edit.objects[i]['classId'] not in (4, 114) for i in node.get('components', ())):
+            continue
+        groups.setdefault(bones.get(node_id, default), set()).add(node_id)
+    if not groups:
+        return [legacy]
+
+    primary = default if default in groups else min(groups)
+    ids = {bone: identity if bone == primary else identity + '_mount_' +
+           hashlib.sha256(bone.encode('utf-8')).hexdigest()[:12] for bone in groups}
+    plans = []
+    for bone, active in sorted(groups.items(), key=lambda row: (row[0] != primary, row[0])):
+        dependencies = scope.resolve(edit, active, children=False)
+        if any(bones.get(node_id, default) != bone for node_id in dependencies):
+            raise ValueError(root.name + '：关联的子发射器必须挂载到同一骨骼')
+        retained = scope.scene_ids(edit, dependencies)
+        if any(node['identity'] in retained and bones.get(node['identity'], default) != bone and
+               any(edit.objects[i]['classId'] not in (4, 114, 198, 199) for i in node['components'])
+               for node in nodes):
+            raise ValueError(root.name + '：跨骨骼发射器的父级含网格或其他原生组件，请将发射器移到独立节点')
+        payload = author if len(groups) == 1 else scope.payload(edit, full, dependencies, resolved=True)
+        mounts = dict(root=identity, attachments=sorted(ids.values()), defaultBone=default, bone=bone,
+                      overrides=overrides if bone == primary else {})
+        plans.append(AttachmentBuild(ids[bone], bone, payload, author, mounts))
+    return plans
 def editor(root):
     raw=root['eff_effect_document'];key=root.as_pointer()
     if key not in _CACHE or _CACHE[key][0]!=raw:_CACHE[key]=(raw,document.Editor(json.loads(raw)))
@@ -504,7 +571,7 @@ def place_particle_mesh(node, context):
     context.view_layer.update()
     synchronize(root)
     desired=assets.mesh_placement_matrix(mesh)
-    node.matrix_world=root.matrix_world@preview.mount_matrix(root).inverted()@desired
+    node.matrix_world=root.matrix_world@preview.mount_matrix(root,bone_name=preview.mount_bone(root,node)).inverted()@desired
     context.view_layer.update()
     edit=synchronize(root);store(root,edit)
     preview.schedule_refresh(root)
@@ -542,6 +609,8 @@ class EFF_PG_effect_object(bpy.types.PropertyGroup):
     owner:PointerProperty(name='挂载目标 Mesh',type=bpy.types.Object,update=preview_settings_updated,poll=lambda self,obj:obj.type=='MESH' and not obj.get('eff_preview'))
     mount:PointerProperty(name='挂载 Empty',type=bpy.types.Object,update=preview_settings_updated,poll=lambda self,obj:__import__(__package__+'.eiem_effect_mounts',fromlist=['eligible']).eligible(obj),description='可选。相对目标 Mesh/骨骼的作者挂点；自动导出父级和动画，无需额外选中')
     bone:StringProperty(name='挂载骨骼',update=preview_settings_updated,description='留空时挂到目标 Mesh 的 Renderer Transform；事件触发暂不支持')
+    emitter_bone:StringProperty(name='挂载骨骼',update=preview_settings_updated,
+        description='指定此发射器的骨骼挂点；留空继承上级发射器或特效根的挂点')
     toggle_keys:CollectionProperty(type=EFF_PG_effect_key)
     build_path:StringProperty(name='原生构建目录',subtype='DIR_PATH')
     compiler:StringProperty(name='AnimeStudio',subtype='FILE_PATH')
@@ -959,6 +1028,7 @@ class EFF_OT_effect_emitter_add(bpy.types.Operator):
             transform=edit.value(clone['transform']);p=transform['m_LocalPosition'];q=transform['m_LocalRotation'];s=transform['m_LocalScale']
             obj.matrix_basis=BASIS@Matrix.LocRotScale(Vector(tuple(p[k] for k in 'xyz')),Quaternion((q['w'],q['x'],q['y'],q['z'])),Vector(tuple(s[k] for k in 'xyz')))@BASIS.inverted()
             obj['eff_effect_node']=clone['identity'];obj['eff_effect_last_matrix']=[obj.matrix_basis[i][j] for i in range(4) for j in range(4)]
+            if source and source!=root:obj.eff_effect.emitter_bone=source.eff_effect.emitter_bone
             renderer=next(i for i in clone['components'] if edit.objects[i]['classId']==199)
             obj.eff_effect.particle_mesh=source.eff_effect.particle_mesh if source else assets.source_meshes(root).get(preview._target(edit,renderer,['m_Mesh']))
             populate(obj,edit,[i for i in clone['components'] if edit.objects[i]['classId']!=1])
@@ -1256,13 +1326,21 @@ class EFF_OT_effect_build(bpy.types.Operator,ExportHelper):
         if self._owns_build:_BUILD_RUNNING=False;self._owns_build=False
         if _EXPORT_JOB is self:_EXPORT_JOB=None
     def cancel(self,context):self._cleanup(context)
-def mesh_attachment_target(owner, all_lods, bone_name='', source_baseline=None):
+def mesh_attachment_target(owner, all_lods, bone_name='', source_baseline=None, *, owner_included=False):
     document.require(owner and owner.type=='MESH' and not owner.get('eff_preview'),
                      '请选择从游戏导入的 Mesh 作为挂载目标')
     rig=preview.mount_rig(owner)
     if bone_name and (not rig or bone_name not in rig.data.bones):
         raise ValueError('挂载骨骼不属于目标 Mesh 的骨架')
-    bone=str(rig.data.bones[bone_name].get('eiem_path',bone_name)) if bone_name else ''
+    bone=''
+    if bone_name:
+        from . import eiem_blender_addon as addon
+        selected=rig.data.bones[bone_name]
+        if addon.is_source_bone(selected):
+            bone=str(selected.get('eiem_path',bone_name))
+        else:
+            document.require(owner_included,'挂载自定义骨骼「'+bone_name+'」时，请将目标 Mesh 和特效一同导出')
+            bone=next(record[0] for item,record,_ in addon.skeleton_author_nodes(rig) if item==selected)
     data=owner.data
     path=str(data.get('eiem_target_path','') or data.get('eiem_source',''))
     asset=str(data.get('eiem_target_asset','') or data.get('eiem_asset',''))
@@ -1296,8 +1374,9 @@ def mesh_attachment_target(owner, all_lods, bone_name='', source_baseline=None):
                 lodAnchor=mount_targets.lod_anchor(proof,use,targets,bone,mesh_space=True))
 
 
-def attachment(root,part='',addon=None,source_baseline=None):
+def attachment(root,part='',addon=None,source_baseline=None,*,owner_included=False,plan=None):
     cfg=root.eff_effect;owner=cfg.owner
+    bone_name=cfg.bone if plan is None or plan.bone is None else plan.bone
     stored = root.get('eff_effect_attachment')
     if cfg.usage==REPLACE_GAME_PREFAB:
         target=validate_replacement_prefab_path(cfg.replacement_prefab)
@@ -1318,11 +1397,14 @@ def attachment(root,part='',addon=None,source_baseline=None):
             if not declared.get(key):
                 raise ValueError(root.name+' attachment declaration lacks '+key)
         position,rotation,scale=(BASIS.inverted()@root.matrix_local@BASIS).decompose()
-        bone=str(cfg.bone or declared.get('bone',''))
+        if plan and plan.author_mounts:
+            declared = declared.get('boneMounts', {}).get(bone_name)
+            document.require(declared, root.name+' 缺少该骨骼的挂载来源，请重新指定目标 Mesh')
+        bone=str(declared.get('bone','') if plan and plan.author_mounts else bone_name or declared.get('bone',''))
         toggle_keys=[switch_controls.validate_switch_key(item.key) for item in cfg.toggle_keys]
         document.require(len(toggle_keys)==len(set(toggle_keys)),'effect toggle keys must be unique')
-        row=dict(declared)
-        row.update(id=root['eff_effect_id'],label=root.name,
+        row={key:value for key,value in declared.items() if key not in ('authorMounts', 'boneMounts')}
+        row.update(id=plan.identity if plan else root['eff_effect_id'],label=root.name,
                    mode='mesh_attachment',part=part or declared.get('part',''),bone=bone,autoplay=cfg.start_visible,
                    keys=toggle_keys,build=bpy.path.abspath(cfg.build_path),
                    position=list(position),rotation=[rotation.x,rotation.y,rotation.z,rotation.w],
@@ -1331,39 +1413,61 @@ def attachment(root,part='',addon=None,source_baseline=None):
         if not cfg.all_lods:row['lodTargets']=[]
         elif not row.get('lodTargets') and declared.get('lodCoverage')!='all' and mount_targets.LOD_TOKEN_RE.search(row['rendererPath']):
             raise ValueError('旧特效没有跨 LOD 挂点来源，请在挂载目标中重新选择原始 Mesh 后导出')
+        if plan and plan.author_mounts:
+            row['authorMounts'] = plan.author_mounts
         return row
     if not owner:raise ValueError(root.name+' 缺少挂载目标 Mesh')
-    mount=mesh_attachment_target(owner,cfg.all_lods,cfg.bone,source_baseline)
+    mount=mesh_attachment_target(owner,cfg.all_lods,bone_name,source_baseline,
+                                 owner_included=bool(part) or owner_included)
     position,rotation,scale=(BASIS.inverted()@root.matrix_local@BASIS).decompose()
     toggle_keys=[switch_controls.validate_switch_key(item.key) for item in cfg.toggle_keys]
     document.require(len(toggle_keys)==len(set(toggle_keys)),'特效显隐按键不能重复')
-    return dict(id=root['eff_effect_id'],label=root.name,mode='mesh_attachment',part=part,autoplay=cfg.start_visible,
+    row = dict(id=root['eff_effect_id'],label=root.name,mode='mesh_attachment',part=part,autoplay=cfg.start_visible,
                 keys=toggle_keys,build=bpy.path.abspath(cfg.build_path),position=list(position),
                 rotation=[rotation.x,rotation.y,rotation.z,rotation.w],scale=list(scale),**mount)
-def build_attachments(effect_roots, source_baseline=None):
+    if plan and plan.author_mounts:
+        row.update(id=plan.identity, authorMounts=plan.author_mounts)
+    return row
+
+
+def build_attachments(effect_roots, source_baseline=None, *, owners=()):
+    if _BUILD_RUNNING:raise ValueError('已有特效正在构建，请完成后再导出人物')
+    owners=set(owners)
     builds=[]
     for selection in export_selections(effect_roots):
         root=selection.root
         require_publishable_effect_usage(root)
-        builds.append((root,ensure_built(root,export_payload(selection),source_baseline)))
+        plans = attachment_builds(selection)
+        for plan in plans:
+            attachment(root, source_baseline=source_baseline, plan=plan,
+                       owner_included=root.eff_effect.owner in owners)
+        for plan in plans:
+            request = build_request(root, plan.payload, identity=plan.identity, cache_bone=plan.bone)
+            output = request.run()
+            if plan.identity == root['eff_effect_id']:
+                root.eff_effect.build_path = str(output)
+            builds.append((root, plan, request))
     return builds
 
 
-def export_attachments(meshes,parts_by_mesh,addon,builds,source_baseline=None):
+def export_attachments(meshes,parts_by_mesh,addon,builds,source_baseline=None,*,animation_ids=None):
     selected={addon.mesh_export_template(obj) for obj in meshes};result=[]
-    for root,request in builds:
+    for root,plan,request in builds:
         owner=root.eff_effect.owner;part=''
         if owner in selected:
             part_ids=parts_by_mesh.get(owner.as_pointer())
             document.require(part_ids,root.name+' 的挂载网格未包含在导出部件中')
             part='Part'+part_ids[0].removeprefix('Mesh')
-        row=attachment(root,part,addon,source_baseline);row['_authorEdit']=request.portable_payload
+        row=attachment(root,part,addon,source_baseline,plan=plan)
+        row['_authorEdit']=plan.author_payload
+        row['build']=str(request.output)
         from . import eiem_effect_author_resources
         row['_native']=effect_codec().read_native_build(request.output)
         row['_resources']=eiem_effect_author_resources.built_resources(request.resources,request.output)
         result.append(row)
     from . import eiem_effect_mounts
-    eiem_effect_mounts.assemble([root for root,_ in builds],result,addon.shape_animation,BASIS)
+    eiem_effect_mounts.assemble([root for root,_,_ in builds],result,addon.shape_animation,BASIS,
+                               animation_ids=animation_ids)
     return result
 
 def effect_codec():
@@ -1378,25 +1482,29 @@ def effect_compiler(root):
     explicit=bpy.path.abspath(root.eff_effect.compiler) if root.eff_effect.compiler else ''
     return effect_publish.compiler_path(explicit if explicit and Path(explicit).is_file() else '')
 
-def build_request(root,payload=None):
+def build_request(root,payload=None,*,identity=None,cache_bone=None):
     if payload is None:payload=export_payload(EffectSelection(root,None))
     from . import eiem_effect_author_resources
     compiled,resources=eiem_effect_author_resources.externalize(synchronize(root),payload)
     compiler=effect_compiler(root)
-    return effect_publish.Build(payload,compiler,effect_cache(),root['eff_effect_id'],effect_codec().read_native_build,
+    slot = identity or root['eff_effect_id']
+    if cache_bone is not None:
+        slot += '\0' + cache_bone
+    return effect_publish.Build(payload,compiler,effect_cache(),slot,effect_codec().read_native_build,
                                 compiled_payload=compiled,resources=resources)
 
-def ensure_built(root,payload=None,source_baseline=None):
+def ensure_built(root,payload=None,source_baseline=None,*,owner_included=False):
     if _BUILD_RUNNING:raise ValueError('已有特效正在构建，请完成后再导出人物')
     # A full export uses current author values too; an old manual build path
     # cannot silently publish a stale version of the effect.
-    attachment(root,source_baseline=source_baseline)
+    attachment(root,source_baseline=source_baseline,owner_included=owner_included)
     request=build_request(root,payload);root.eff_effect.build_path=str(request.run())
     return request
 
 class ExportBatch:
     """One selection, one destination, one publication for all effect roots."""
-    def __init__(self,roots,destination,include_switches=True,active_groups=None):
+    def __init__(self,roots,destination,include_switches=True,active_groups=None, *, partial=False,
+                 animation_ids=None):
         from . import eiem_shortcut_ui
         roots = list(roots)
         if include_switches and active_groups is None:
@@ -1407,23 +1515,23 @@ class ExportBatch:
                          if root not in selected)
         self.active_groups = active_groups or ()
         self.selections=export_selections(roots);self.roots=[s.root for s in self.selections];self.destination=Path(destination).resolve()
-        self.requests=[];self.states=[];self.index=0;self.current=None;self.stats=None;self.owns_build=False
+        self.requests=[];self.plans=[];self.index=0;self.current=None;self.stats=None;self.owns_build=False
         self.started=time.perf_counter()
         self.costs=dict(author=0.,compile=0.,verify=0.,publish=0.);self.compile_started=0.
         self.snapshot=assets.ExportSnapshot()
         self.include_switches = include_switches
+        self.partial = partial
+        self.animation_ids = animation_ids
         document.require(self.roots,'请选择 EFF 网格或特效根 / 发射器')
         document.require(not _BUILD_RUNNING,'已有特效正在构建')
         for selection in self.selections:
             root=selection.root
             require_publishable_effect_usage(root)
-            attachment(root)
-            edit=synchronize(root);store(root,edit)
-            payload=export_payload(selection,self.snapshot)
-            # The clean baseline is loaded separately; only its source path is
-            # needed here, not a second deep copy of the entire edited catalog.
-            self.states.append(dict(source=edit.state['source']))
-            self.requests.append(build_request(root,payload))
+            plans = attachment_builds(selection, self.snapshot)
+            for plan in plans:
+                attachment(root, plan=plan)
+                self.plans.append((root, plan))
+                self.requests.append(build_request(root, plan.payload, identity=plan.identity, cache_bone=plan.bone))
         self.costs['author']=(time.perf_counter()-self.started)*1000
 
     def poll(self):
@@ -1443,29 +1551,25 @@ class ExportBatch:
             self.current=request;self.compile_started=time.perf_counter();request.start();return False
         phase=time.perf_counter()
         rows=[]
-        from . import eiem_effect_export, eiem_format, eiem_shortcut_ui, eiem_blender_controls
-        effect_baselines={}
-        for selection,request,state in zip(self.selections,self.requests,self.states):
-            root=selection.root
-            current=document.dumps(export_payload(selection,self.snapshot)).encode('utf-8')
-            document.require(current==request.author,'构建期间特效有修改，请再次导出；上一 Mod 保留')
-            row=attachment(root);row['part']='';row['build']=str(request.output)
+        from . import eiem_effect_author_resources, eiem_effect_export, eiem_shortcut_ui, eiem_blender_controls
+        current = [(selection.root, plan) for selection in self.selections
+                   for plan in attachment_builds(selection, self.snapshot)]
+        document.require(current == self.plans, '构建期间特效有修改，请再次导出；上一 Mod 保留')
+        for (root,plan),request in zip(self.plans,self.requests):
+            row=attachment(root,plan=plan);row['part']='';row['build']=str(request.output)
             row['_native']=effect_codec().read_native_build(request.output)
-            from . import eiem_effect_author_resources
             row['_resources']=eiem_effect_author_resources.built_resources(request.resources,request.output)
-            row['_source']=state['source']
-            source=state['source']
-            if source not in effect_baselines:
-                effect_baselines[source]=document.load_source(source)
+            row['_authorEdit']=plan.author_payload
+            row['_source']=plan.author_payload['source']
             rows.append(row)
         from . import eiem_effect_mounts, eiem_shape_animation
-        eiem_effect_mounts.assemble(self.roots,rows,eiem_shape_animation,BASIS)
+        mount_roots = [root for root, _ in self.plans]
+        eiem_effect_mounts.assemble(mount_roots,rows,eiem_shape_animation,BASIS,
+                                   animation_ids=self.animation_ids)
         if not self.include_switches:
             for row in rows:
                 row['keys'] = []
-        for row,request,state in zip(rows,self.requests,self.states):
-            row['_authorData']=eiem_format.encode_format3_effect_author(state['source'],effect_baselines[state['source']],{k:v for k,v in row.items() if not k.startswith('_')},request.portable_payload)
-        eiem_effect_mounts.collect_animation_tracks(self.roots, rows, self.include_switches)
+        eiem_effect_mounts.collect_animation_tracks(mount_roots, rows, self.include_switches)
         self.costs['author']+=(time.perf_counter()-phase)*1000
         phase=time.perf_counter()
         for request in self.requests:
@@ -1474,18 +1578,29 @@ class ExportBatch:
         self.costs['verify']=(time.perf_counter()-phase)*1000
         phase=time.perf_counter()
         switch_defs = eiem_shortcut_ui.add_operation_groups(bpy.context.scene, (), self.active_groups)
-        shortcut_actions = (eiem_shortcut_ui.export_actions(bpy.context.scene, switch_defs, self.active_groups)
+        shortcut_actions = (eiem_shortcut_ui.export_actions(
+                            bpy.context.scene, switch_defs, self.active_groups,
+                            animation_ids=self.animation_ids,
+                            effect_ids={root['eff_effect_id'] for root in self.roots}
+                            if self.animation_ids is not None else None)
                             if self.include_switches else ())
         switches = [eiem_blender_controls.switch_record(row) for row in switch_defs]
-        character_update=eiem_effect_export.publish(self.destination, rows, shortcut_actions, switches, bpy.context.scene)
+        changes = {}
+        character_update=eiem_effect_export.publish(
+            self.destination, rows, shortcut_actions, switches, bpy.context.scene,
+            partial=self.partial, changes=changes)
         self.costs['publish']=(time.perf_counter()-phase)*1000
         elapsed=time.perf_counter()-self.started
-        for root,request in zip(self.roots,self.requests):
+        for (root,plan),request in zip(self.plans,self.requests):
+            if plan.identity != root['eff_effect_id']:
+                continue
             root.eff_effect.build_path=str(request.output)
             root.eff_effect.status=('已更新角色包特效' if character_update else '已导出特效')+'（%.2f 秒%s）'%(elapsed,'，复用构建' if request.reused else '')
-        self.stats=dict(meshes=0,materials=0,textures=0,effects=len(rows),exportSeconds=elapsed,
+        self.stats=dict(meshes=0,materials=0,textures=0,effects=len(self.roots),exportSeconds=elapsed,
             resourceScope='ALL',effectOnly=True,characterEffectUpdate=character_update,effectBuilds=sum(not r.reused for r in self.requests),
-            exportCostsMs=dict(self.costs))
+            exportCostsMs=dict(self.costs),publicationChanges=changes,
+            authorAnimations=eiem_shape_animation.exported_group_labels(
+                *(row.get('_mount_tracks', ()) for row in rows)))
         print('[EFF] 特效导出：整理 %.2fs / 构建 %.2fs / 校验 %.2fs / 发布 %.2fs；复用 %d / 构建 %d'%(
             self.costs['author']/1000,self.costs['compile']/1000,self.costs['verify']/1000,self.costs['publish']/1000,
             sum(r.reused for r in self.requests),self.stats['effectBuilds']))
@@ -1657,6 +1772,13 @@ def draw_structure(layout,obj,root,edit):
     layout.label(text='当前编辑：'+role+' · '+obj.name)
     if is_emitter(obj):
         op=layout.operator('eiem.effect_curve_edit',text='编辑全部曲线',icon='GRAPH');op.object_name=obj.name
+        if obj!=root and root.eff_effect.usage==MESH_ATTACHMENT:
+            rig=preview.mount_rig(root.eff_effect.owner)
+            if rig:
+                layout.prop_search(obj.eff_effect,'emitter_bone',rig.data,'bones',text='挂载骨骼')
+                if not obj.eff_effect.emitter_bone:
+                    inherited=preview.mount_bone(root,obj.parent)
+                    layout.label(text='继承：'+(inherited or '目标 Renderer'))
     row=layout.row(align=True)
     row.operator('eiem.effect_emitter_add',text='添加发射器…',icon='ADD')
     if is_emitter(obj):
@@ -1757,6 +1879,10 @@ class EFF_PT_effect_object(bpy.types.Panel):
                             rig=preview.mount_rig(cfg.owner)
                             if rig:body.prop_search(cfg,'bone',rig.data,'bones',text='挂载骨骼 (留空为 Renderer)')
                             else:body.prop(cfg,'bone',text='挂载骨骼 (留空为 Renderer)')
+                            if rig and cfg.bone in rig.data.bones:
+                                from . import eiem_blender_addon as addon
+                                if not addon.is_source_bone(rig.data.bones[cfg.bone]):
+                                    effect_ui.hint(body,'自定义骨骼挂点需与目标 Mesh 一同导出。')
                             body.label(text='仅在命中该 Mesh 时挂载；不会替换游戏原特效')
                             effect_ui.hint(body,'选择 Empty 可添加可动画挂点；留空跟随 Renderer/骨骼。导出自动收集挂点，无需额外选中。')
                         else:
@@ -1764,7 +1890,7 @@ class EFF_PT_effect_object(bpy.types.Panel):
                             body.label(text='会影响该逻辑 Prefab 的所有调用',icon='INFO')
                             effect_ui.hint(body,'导出按此逻辑 Prefab 命中，在游戏加载该特效时替换；播放和挂点由游戏调用者管理。')
                     elif key=='export':
-                        effect_ui.hint(body,'选中一个或多个特效，用“文件 → 导出 → EFF Mod 包”统一导出。')
+                        effect_ui.hint(body,'选中特效后可导出所选 Mod，也可将它加入「Mod 包详细」后按列表导出。')
                         if not root.get(project_source.SOURCE_KEY):
                             op=body.operator('eiem.effect_source_restore',icon='FILE_FOLDER');op.root_name=root.name
                         advanced,settings=body.panel('eff_export_advanced',default_closed=True);advanced.label(text='编译器 / 编辑数据')

@@ -22,6 +22,11 @@ def runtime_identity(clip):
     return getattr(clip,'runtime_id','') or clip.identity
 
 
+def exported_group_labels(*clip_sets):
+    return {clip['_groupIdentity']: clip['label'] or clip['_groupIdentity']
+            for clips in clip_sets for clip in clips if clip.get('_groupIdentity')}
+
+
 def group_settings(clip):
     return dict(((field,getattr(clip,field)) for field in SHARED_FIELDS),
                 runtime_id=runtime_identity(clip))
@@ -97,6 +102,30 @@ def object_materials(obj):
             yield from (option.material for option in switch.options if option.material)
 
 
+def export_member_objects(scene, identity):
+    """Find scene meshes, rigs and effects that carry this animation."""
+    shapes = {obj.data for obj, _ in group_members(identity)}
+    bones = {obj for obj, _ in bone_group_members(identity)}
+    materials = {material for material, _ in material_group_members(identity)}
+    objects = set()
+    for obj in scene.objects:
+        root = _addon.effect_editor.root_of(obj)
+        if obj in bones:
+            objects.add(root or obj)
+        if obj.type != 'MESH' or root:
+            continue
+        if obj.data in shapes or obj.find_armature() in bones:
+            objects.add(obj)
+        elif materials.intersection(object_materials(obj)):
+            used_slots = {poly.material_index for poly in obj.data.polygons}
+            if any(index < len(obj.material_slots) and obj.material_slots[index].material in materials
+                   for index in used_slots) or any(
+                       switch.slot_index in used_slots and any(option.material in materials for option in switch.options)
+                       for switch in obj.eiem_material_switches):
+                objects.add(obj)
+    return objects
+
+
 def all_groups(scene=None):
     objects = bpy.data.objects if scene is None else scene.objects
     meshes = bpy.data.meshes if scene is None else {obj.data for obj in objects if obj.type == 'MESH'}
@@ -122,9 +151,9 @@ def material_group_members(identity):
 
 def material_group_tracks(identity, members):
     for material in dict.fromkeys(material for material, _ in members):
-        for member, track in _addon.material_animation.action_tracks(material, strict=False):
-            if member.identity == identity:
-                yield material, member, track
+        for member, track in _addon.material_animation.action_tracks(
+                material, strict=False, animation_ids={identity}):
+            yield material, member, track
 
 
 def source_actions(identity):
@@ -137,7 +166,7 @@ def source_actions(identity):
 
 def face_curves(obj,clip):
     return (eiem_vmd_face.native_curves(curves(clip.action,clip.slot_handle,'OBJECT'))
-            if obj.type=='ARMATURE' else {})
+            if obj.type=='ARMATURE' and not getattr(clip,'shared_bone_slot',False) else {})
 
 def action_channels(identity):
     """Project actual Action channels, without maintaining a second channel list."""
@@ -200,8 +229,13 @@ def selected_channel_plan(objects,identity='',source_action=None):
         if not material.animation_data or not material.animation_data.action:continue
         if source_action is not None and material.animation_data.action!=source_action:continue
         tracks=_addon.material_animation.discover_action_tracks(material)
+        linked = {clip.property for clip in material.eiem_material_animations
+                  if clip.identity == identity and clip.linked_source}
+        if conflict := next((track['property'] for track in tracks if track['property'] in linked), None):
+            raise ValueError(material.name + ' 已共享 ' + conflict + '，请先移除此参数的共享绑定')
         existing={(clip.source_path,clip.property) for clip in material.eiem_material_animations
                   if clip.identity==identity
+                  and not clip.linked_source
                   and _addon.material_animation.resolve_source_action(material,clip)==(
                       material.animation_data.action,
                       getattr(material.animation_data.action_slot,'handle',0))}
@@ -242,7 +276,16 @@ def apply_channel_plan(plan,identity,settings):
                 if previous is not None:
                     clip.game_clock=previous.game_clock
                     clip.face_avatar_path=previous.face_avatar_path
-            else:_addon.material_animation.import_action(owner,identity,settings,tracks=row['tracks'])
+                if row.get('shared_bone'):
+                    clip.shared_bone_slot = True
+                    clip.game_clock = row['source_game_clock']
+            elif kind=='MATERIAL':
+                if 'source' in row:
+                    for source_clip, track in row['tracks']:
+                        _addon.material_animation.add_linked_track(
+                            owner,row['source'],source_clip,track,identity,settings)
+                else:
+                    _addon.material_animation.import_action(owner,identity,settings,tracks=row['tracks'])
         return sum(len(row['tracks']) if row['kind']=='MATERIAL' else len(row['new_channels'])
                    for row in plan)
     except Exception:
@@ -289,11 +332,102 @@ def add_action_channels(clip,objects):
     return apply_channel_plan(plan,clip.identity,group_settings(clip))
 
 
-def bind_source_actions(identity):
+def target_sources(identity, kind):
+    if kind == 'MATERIAL':
+        members = ((material, member) for material, member in material_group_members(identity)
+                   if not member.linked_source)
+    elif kind == 'SHAPE':
+        members = group_members(identity)
+    else:
+        members = ((obj, member) for obj, member in bone_group_members(identity)
+                   if obj.type == 'ARMATURE')
+    return {owner.name: owner for owner, _ in members}
+
+
+def source_material_tracks(material, identity):
+    return _addon.material_animation.action_tracks(
+        material, strict=False, animation_ids={identity}, include_linked=False)
+
+
+def bind_selected_targets(clip, kind, source, objects, *, parameter=''):
+    """Fan out one existing source slot/parameter to compatible selected targets."""
+    identity = clip.identity
+    plan, skipped = [], {}
+    if kind == 'MATERIAL':
+        animation = _addon.material_animation
+        tracks = [(member, track) for member, track in source_material_tracks(source, identity)
+                  if not parameter or parameter == track['property']]
+        if not tracks:
+            raise ValueError('源材质没有可共享的参数曲线')
+        targets = {material for obj in objects for material in object_materials(obj)}
+        targets.discard(source)
+        for material in sorted(targets, key=lambda item: item.name.casefold()):
+            if not material.is_editable:
+                skipped[material.name] = '只读'
+                continue
+            occupied = {member.property for member in material.eiem_material_animations
+                        if member.identity == identity}
+            occupied.update(track['property'] for _, track in animation.action_tracks(
+                material, strict=False, animation_ids={identity}))
+            matching = [(member, track) for member, track in tracks
+                        if track['property'] not in occupied and animation.linked_target_track(material, track)]
+            if matching:
+                plan.append(dict(kind=kind, owner=material, source=source, tracks=matching))
+            else:
+                skipped[material.name] = '无匹配参数或已有轨道'
+    else:
+        members = dict(group_members(identity) if kind == 'SHAPE' else bone_group_members(identity))
+        member = members.get(source)
+        if not member or not member.action:
+            raise ValueError('源目标没有可共享的 Action')
+        targets = unique_meshes(objects) if kind == 'SHAPE' else [
+            obj for obj in dict.fromkeys(objects) if obj.type == 'ARMATURE']
+        existing = {obj.data if kind == 'SHAPE' else obj for obj in members}
+        for obj in targets:
+            container = obj.data if kind == 'SHAPE' else obj
+            if obj == source or (kind == 'SHAPE' and obj.data == source.data):
+                continue
+            if container in existing or not container.is_editable or (
+                    kind == 'SHAPE' and obj.data.shape_keys and not obj.data.shape_keys.is_editable):
+                skipped[obj.name] = '已有轨道或只读'
+                continue
+            if kind == 'SHAPE':
+                found = shape_curves(obj, member) if obj.data.shape_keys else {}
+            else:
+                found = bone_curves(obj, member)
+                # The source slot is also used for Blender evaluation during
+                # export. Reject inconsistent rotation modes instead of sampling
+                # a different pose from the one displayed in EFF preview.
+                if any(source.pose.bones.get(name)
+                       and source.pose.bones[name].rotation_mode != obj.pose.bones[name].rotation_mode
+                       and any(c.data_path.rpartition('.')[2].startswith('rotation_') for c in tracks)
+                       for name, tracks in found.items()):
+                    skipped[obj.name] = '同名骨骼的旋转模式不一致'
+                    continue
+                if has_game_bone_curves(obj, found) and not member.game_clock:
+                    skipped[obj.name] = '目标含游戏骨骼，源轨道须启用「跟随游戏动作」'
+                    continue
+            if found:
+                descriptor = (member, found, clip.start, clip.end)
+                plan.append(dict(kind=kind, owner=obj, descriptor=descriptor,
+                                 new_channels=list(found), shared_bone=kind == 'BONE',
+                                 source_game_clock=getattr(member, 'game_clock', False)))
+            else:
+                skipped[obj.name] = '无匹配的形态键或骨骼'
+    if not plan:
+        details = '、'.join(f'{name}（{reason}）' for name, reason in skipped.items())
+        raise ValueError('没有可绑定的新目标' + ('：' + details if details else '，请先选中目标对象'))
+    return apply_channel_plan(plan, identity, group_settings(clip)), skipped
+
+
+def bind_source_actions(identity, *, kind=None, owner_name=''):
     """Bind the editable source slots, independently of temporary playback."""
     planned=[]
     members=[(obj,clip) for obj,clip in bone_group_members(identity)]
-    members.extend((obj.data.shape_keys,clip) for obj,clip in group_members(identity))
+    if owner_name:
+        members = [(obj, clip) for obj, clip in members if kind in ('BONE', 'FACE') and obj.name == owner_name]
+    members.extend((obj.data.shape_keys,clip) for obj,clip in group_members(identity)
+                   if not owner_name or (kind == 'SHAPE' and obj.name == owner_name))
     for target,member in members:
         action=member.action
         slot=next((slot for slot in action.slots if slot.handle==member.slot_handle),None) if action else None
@@ -301,10 +435,13 @@ def bind_source_actions(identity):
         planned.append((target,action,slot))
     material_bindings={}
     for material,member,_ in material_group_tracks(identity,material_group_members(identity)):
+        source = member.source_material if member.linked_source else material
+        if owner_name and (kind != 'MATERIAL' or source.name != owner_name):
+            continue
         action,handle=_addon.material_animation.resolve_source_action(material,member)
         binding=(action,handle)
-        if material_bindings.setdefault(material,binding)!=binding:
-            raise ValueError(material.name+' 在此组使用了多个源 Action 或插槽，请在材质上分别编辑')
+        if material_bindings.setdefault(source,binding)!=binding:
+            raise ValueError(source.name+' 在此组使用了多个源 Action 或插槽，请在材质上分别编辑')
     for material,(action,handle) in material_bindings.items():
         slot=next((slot for slot in action.slots if slot.handle==handle),None) if handle else None
         if not slot and not hasattr(action,'fcurves'):
@@ -315,6 +452,36 @@ def bind_source_actions(identity):
         animation=target.animation_data_create()
         animation.action=action
         if slot:animation.action_slot=slot
+
+
+def focus_target(context, kind, owner_name):
+    """Select the source object so its keys are visible in Blender's Action Editor."""
+    if kind == 'MATERIAL':
+        material = bpy.data.materials.get(owner_name)
+        if material is None:
+            raise ValueError('源材质已删除')
+        current = context.view_layer.objects.active
+        candidates = sorted(context.view_layer.objects, key=lambda obj: (obj != current, obj.name))
+        for obj in candidates:
+            if obj.type != 'MESH' or not obj.visible_get():
+                continue
+            index = next((i for i, slot in enumerate(obj.material_slots) if slot.material == material), -1)
+            if index >= 0:
+                obj.active_material_index = index
+                break
+        else:
+            raise ValueError('请在当前视图显示一个实际使用源材质的网格')
+    elif kind == 'SHAPE':
+        original = bpy.data.objects.get(owner_name)
+        obj = next((obj for obj in context.view_layer.objects
+                    if original and obj.type == 'MESH' and obj.data == original.data
+                    and obj.visible_get()), None)
+    else:
+        obj = context.view_layer.objects.get(owner_name)
+    if obj is None or not obj.visible_get():
+        raise ValueError('请先在当前视图显示源目标')
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
 
 def action_source_objects(action):
     """Find real users of an Action; resolving bindings is an explicit UI action."""
@@ -331,11 +498,41 @@ def remove_action_channel(identity,kind,owner_name,channel_name):
     if kind=='MATERIAL':
         material=bpy.data.materials.get(owner_name)
         if material is None:raise ValueError('通道材质已删除')
+        if any(member.linked_source and member.source_material == material
+               and member.property == channel_name for _, member in material_group_members(identity)):
+            raise ValueError('其他材质正在使用该曲线，请先移除它们的绑定')
         _addon.material_animation.remove_track(material,identity,channel_name)
         return
     members=group_members(identity) if kind=='SHAPE' else bone_group_members(identity)
     owner,clip=next(((obj,clip) for obj,clip in members if obj.name==owner_name),(None,None))
     if clip is None:raise ValueError('动作通道已删除')
+    if not channel_name:
+        if kind == 'SHAPE':
+            remove_member(owner, identity)
+        else:
+            remove_bone_member(owner, identity)
+        return
+    if kind=='FACE' and channel_name:
+        if clip.action:
+            target_path=eiem_vmd_face.control_path(channel_name)
+            if hasattr(clip.action,'fcurves'):
+                for curve in [c for c in clip.action.fcurves if c.data_path==target_path]:
+                    clip.action.fcurves.remove(curve)
+            else:
+                slot=next((s for s in clip.action.slots if s.handle==clip.slot_handle and s.target_id_type=='OBJECT'),None)
+                if slot is not None:
+                    for layer in clip.action.layers:
+                        for strip in layer.strips:
+                            bag=strip.channelbag(slot) if hasattr(strip,'channelbag') else None
+                            if bag:
+                                for curve in [c for c in bag.fcurves if c.data_path==target_path]:
+                                    bag.fcurves.remove(curve)
+        index=next((i for i,item in enumerate(clip.channels) if item.name==channel_name),None)
+        if index is not None:
+            clip.channels.remove(index)
+        if not bone_curves(owner,clip) and not face_curves(owner,clip):
+            remove_bone_member(owner,identity)
+        return
     index=next((i for i,item in enumerate(clip.channels) if item.name==channel_name),None)
     if index is None:raise ValueError('动作通道已删除')
     clip.channels.remove(index)
@@ -592,7 +789,7 @@ def export_clips(obj, addon, include_hotkeys=True, *, clips=None, control_record
         result.append(dict(id=runtime_identity(clip),_groupIdentity=clip.identity,label=clip.label,key=clip.hotkey if include_hotkeys else '',duration=duration,speed=clip.speed,speedVariable=clip.speed_variable or None,loop=clip.loop,autoplay=clip.autoplay,sample_rate=clip.sample_rate,channels=channels))
     return result
 
-def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True):
+def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids=None):
     result=[];scene=bpy.context.scene;fps=scene.render.fps/scene.render.fps_base
     basis=addon.unity_transform_matrix_to_blender_basis()
     inverse_basis=basis.inverted()
@@ -607,7 +804,7 @@ def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True):
         display_rest=bone.parent.matrix_local.inverted()@bone.matrix_local if bone.parent else bone.matrix_local
         rest_conversion[bone.name]=native_rest @ (inverse_basis@display_rest@basis).inverted()
     for clip in obj.eiem_bone_animations:
-        if not clip.enabled: continue
+        if not clip.enabled or (animation_ids is not None and clip.identity not in animation_ids): continue
         if not clip.action: raise ValueError('骨骼/挂点动画缺少 Action：'+clip.label)
         animation=obj.animation_data
         if animation and (animation.drivers or any(not track.mute for track in animation.nla_tracks)):
@@ -708,6 +905,7 @@ class EFF_PG_bone_animation(bpy.types.PropertyGroup):
     enabled: BoolProperty(name='导出',default=True,update=sync_settings)
     action: PointerProperty(name='骨骼 / 挂点 Action',type=bpy.types.Action,poll=compatible_bone_action)
     slot_handle: IntProperty(name='Action 插槽')
+    shared_bone_slot: BoolProperty(options={'HIDDEN'})
     start: FloatProperty(name='起始帧',default=1,update=sync_settings)
     end: FloatProperty(name='结束帧',default=60,update=sync_settings)
     loop: BoolProperty(name='循环播放',default=True,update=sync_settings)
@@ -774,9 +972,14 @@ def stop_preview_before_scene_change(*_args):
     stop_preview(bpy.context)
 
 
-def copy_preview_curve(target, source, start, speed, source_frames):
-    if source.keyframe_points and not source.modifiers and not source.sampled_points:
+def copy_preview_curve(target, source, start, speed, source_frames, *, target_path=None):
+    # Blender's copy API adds under the original path before we can remap it.
+    source_path_free = (target_path is None or target_path == source.data_path
+                        or target.find(source.data_path, index=source.array_index) is None)
+    if source_path_free and source.keyframe_points and not source.modifiers and not source.sampled_points:
         curve=target.new_from_fcurve(source)
+        if target_path is not None:
+            curve.data_path = target_path
         for point in curve.keyframe_points:
             left, right=point.handle_left.copy(), point.handle_right.copy()
             point.handle_left_type=point.handle_right_type='FREE'
@@ -784,7 +987,7 @@ def copy_preview_curve(target, source, start, speed, source_frames):
             point.handle_left=(1+(left.x-start)/speed,left.y)
             point.handle_right=(1+(right.x-start)/speed,right.y)
     else:
-        curve=target.new(data_path=source.data_path,index=source.array_index)
+        curve=target.new(data_path=target_path or source.data_path,index=source.array_index)
         curve.keyframe_points.add(len(source_frames))
         for point,frame in zip(curve.keyframe_points,source_frames):
             point.co=(1+(frame-start)/speed,source.evaluate(frame))
@@ -818,7 +1021,7 @@ def start_preview(context,clip):
                 plan=eiem_vmd_face.face_plan(bpy.path.abspath(member.face_avatar_path),native,
                     eiem_vmd_retarget.source_bones(obj),_addon.unity_transform_matrix_to_blender_basis())
                 facial=eiem_vmd_face.sample_face(native,plan,source_frames)
-                if set(found)&facial.keys():raise ValueError('身体和表情动画包含重复骨骼')
+                facial={name:samples for name,samples in facial.items() if name not in found}
         if not selected and not facial:continue
         if obj.as_pointer() in seen: raise ValueError('动画组重复包含同一对象：'+obj.name)
         seen.add(obj.as_pointer());planned_bones.append((obj,found,selected,facial))
@@ -826,7 +1029,7 @@ def start_preview(context,clip):
     for material,_member,track in material_group_tracks(clip.identity,material_group_members(clip.identity)):
         channels=planned_materials.setdefault(material,{})
         for curve in track['curves'].values():
-            key=(curve.data_path,curve.array_index)
+            key=(track['source_path'],curve.array_index)
             if channels.setdefault(key,curve)!=curve:
                 raise ValueError(material.name+' 在此组有多个动画写入同一材质参数')
     if not (planned or planned_bones or planned_materials):
@@ -870,8 +1073,9 @@ def start_preview(context,clip):
                                          had_animation=had_animation,properties=properties))
             slot=preview.slots.new(id_type='MATERIAL',name=material.name)
             bag=strip.channelbag(slot,ensure=True)
-            for source_curve in channels.values():
-                copy_preview_curve(bag.fcurves,source_curve,clip.start,clip.speed,source_frames)
+            for (path, _), source_curve in channels.items():
+                copy_preview_curve(bag.fcurves, source_curve, clip.start, clip.speed, source_frames,
+                                   target_path=path)
             anim.action=preview;anim.action_slot=slot
         scene.frame_start=1;scene.frame_end=math.ceil(1+duration_frames);scene.frame_set(1)
         if context.screen and not context.screen.is_animation_playing: bpy.ops.screen.animation_play()

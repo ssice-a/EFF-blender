@@ -1,12 +1,144 @@
 """Action selection, preview and export settings for EFF animations."""
 import bpy
-from bpy.props import EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 if __package__:
+    from . import eiem_animation, eiem_vmd_face
     from .eiem_vmd_import import EFF_OT_import_vmd
 else:
+    import eiem_animation
+    import eiem_vmd_face
     from eiem_vmd_import import EFF_OT_import_vmd
 
 _animation=None
+
+
+def binding_sources(operator, _context, query):
+    return [name for name in _animation.target_sources(operator.identity, operator.kind)
+            if query.casefold() in name.casefold()]
+
+
+def binding_parameters(operator, _context, query):
+    material = bpy.data.materials.get(operator.owner_name)
+    if material is None:
+        return []
+    return sorted({track['property'] for _, track in
+                   _animation.source_material_tracks(material, operator.identity)
+                   if query.casefold() in track['property'].casefold()})
+
+
+def remove_animation_references(model, identity):
+    for scene in bpy.data.scenes:
+        if not scene.is_editable:
+            continue
+        model._addon.remove_animation_from_export_list(scene, identity)
+        commands = scene.eiem_shortcut_commands
+        for index in reversed(range(len(commands))):
+            if commands[index].kind == 'ANIMATION' and commands[index].target == identity:
+                commands.remove(index)
+
+
+def _active_face_avatar_path(context):
+    if _animation is not None:
+        clip = _animation.active_clip(context)
+        if clip is not None:
+            for owner, member in _animation.bone_group_members(clip.identity):
+                if owner.type == 'ARMATURE' and member.face_avatar_path:
+                    return bpy.path.abspath(member.face_avatar_path)
+    return ''
+
+
+def face_control_search(_operator, context, query):
+    controls = eiem_vmd_face.available_controls(_active_face_avatar_path(context))
+    needle = query.casefold()
+    return [name for name in controls if needle in name.casefold()]
+
+
+def _face_target_armature(context):
+    try:
+        rig = eiem_animation.target_armature(context)
+        return rig if rig and rig.type == 'ARMATURE' and not rig.library and not rig.data.library else None
+    except ValueError:
+        return None
+
+
+class EFF_OT_face_control(bpy.types.Operator):
+    bl_idname = 'eiem.face_control'
+    bl_label = '游戏表情通道'
+    bl_options = {'UNDO', 'INTERNAL'}
+    operation: EnumProperty(items=(
+        ('ADD', '添加表情通道', '在骨架上添加原生游戏表情权重滑块（0–1）'),
+        ('ADD_COMMON', '添加常用眨眼与口型', '一键添加眨眼与あいうえお原生表情滑块'),
+        ('KEYFRAME', '插入关键帧', '在当前帧为指定表情通道插入关键帧'),
+        ('KEYFRAME_ALL', '全部表情插帧', '在当前帧为骨架上所有 EFF 表情滑块插入关键帧'),
+        ('RESET_ALL', '归零全部表情', '将骨架上所有 EFF 表情滑块重置为 0'),
+        ('REMOVE', '移除表情滑块', '从骨架移除该自定义表情属性（不影响已有 Action 关键帧）'),
+    ))
+    control_name: StringProperty(name='表情通道', search=face_control_search, options={'SKIP_SAVE'})
+    mirror_pair: BoolProperty(name='同时添加左右对称通道', default=True, options={'SKIP_SAVE'})
+
+    def invoke(self, context, _event):
+        if self.operation == 'ADD' and not self.control_name:
+            return context.window_manager.invoke_props_dialog(self, title='添加原生游戏表情通道')
+        return self.execute(context)
+
+    def draw(self, _context):
+        self.layout.prop(self, 'control_name')
+        self.layout.prop(self, 'mirror_pair')
+
+    def execute(self, context):
+        try:
+            rig = _face_target_armature(context)
+            if rig is None:
+                raise ValueError('请先选中一个本地角色骨架或绑定到该骨架的网格')
+            if self.operation == 'ADD':
+                name = self.control_name.strip()
+                if not name:
+                    raise ValueError('请选择或输入一个原生表情通道名（如 eye_happy_m_L_ctrl）')
+                added = [name]
+                eiem_vmd_face.ensure_property(rig, name)
+                if self.mirror_pair:
+                    other = eiem_vmd_face.mirror_control(name)
+                    if other:
+                        eiem_vmd_face.ensure_property(rig, other)
+                        added.append(other)
+                self.report({'INFO'}, '已添加表情通道：' + '、'.join(added))
+            elif self.operation == 'ADD_COMMON':
+                common = (
+                    'eye_thinkcloseeyes_a_L_ctrl', 'eye_thinkcloseeyes_a_R_ctrl',
+                    'eye_happy_m_L_ctrl', 'eye_happy_m_R_ctrl',
+                    'mouth_a_normal_ctrl', 'mouth_i_normal_ctrl', 'mouth_u_normal_ctrl',
+                    'mouth_e_normal_ctrl', 'mouth_o_normal_ctrl', 'mouth_happy_m_ctrl',
+                )
+                for name in common:
+                    eiem_vmd_face.ensure_property(rig, name)
+                self.report({'INFO'}, f'已添加 {len(common)} 个常用游戏表情通道')
+            elif self.operation == 'KEYFRAME':
+                name = self.control_name.strip()
+                eiem_vmd_face.ensure_property(rig, name)
+                rig.keyframe_insert(data_path=eiem_vmd_face.control_path(name),
+                                    frame=context.scene.frame_current, group='游戏表情')
+            elif self.operation == 'KEYFRAME_ALL':
+                props = eiem_vmd_face.rig_face_properties(rig)
+                if not props:
+                    raise ValueError('当前骨架尚未添加任何 EFF 表情通道')
+                frame = context.scene.frame_current
+                for name, _key in props:
+                    rig.keyframe_insert(data_path=eiem_vmd_face.control_path(name),
+                                        frame=frame, group='游戏表情')
+                self.report({'INFO'}, f'已在第 {frame} 帧插入 {len(props)} 条表情关键帧')
+            elif self.operation == 'RESET_ALL':
+                for _name, key in eiem_vmd_face.rig_face_properties(rig):
+                    rig[key] = 0.0
+                rig.update_tag()
+            elif self.operation == 'REMOVE':
+                key = eiem_vmd_face.CONTROL_PREFIX + self.control_name.strip()
+                if key in rig:
+                    del rig[key]
+                    rig.update_tag()
+            return {'FINISHED'}
+        except (ValueError, KeyError, RuntimeError, TypeError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
 
 
 class EFF_OT_animation(bpy.types.Operator):
@@ -15,6 +147,8 @@ class EFF_OT_animation(bpy.types.Operator):
     bl_options={'UNDO','INTERNAL'}
     operation:EnumProperty(items=(('ATTACH_SELECTED','加入所选对象的 Action','将所选对象绑定的 Action 加入一段合播动画'),
         ('ADD','加入所选对象','将所选对象当前绑定的 Action 合入当前动画'),
+        ('BIND_TARGETS','绑定所选目标','让所选对象使用现有曲线，无需复制关键帧'),
+        ('PACKAGE','加入 Mod 包列表','将当前动画与它在场景中的网格、骨架一起加入 Mod 包列表'),
         ('IMPORT','加入 Action','使用已有 Action 的实际绑定对象'),
         ('SELECT','选择动画','查看这段动画的导出设置'),
         ('EDIT','编辑 Action','将源 Action 绑定到对象以编辑关键帧'),
@@ -24,17 +158,37 @@ class EFF_OT_animation(bpy.types.Operator):
     action_name:StringProperty(options={'HIDDEN'})
     switch_group:StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
     identity:StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
-    kind:StringProperty(options={'HIDDEN'})
-    owner_name:StringProperty(options={'HIDDEN'})
+    kind:EnumProperty(name='目标类型', items=(
+        ('MATERIAL','材质','匹配所选网格上的同名、同类型 Shader 参数'),
+        ('SHAPE','形态键','匹配所选网格上的同名形态键'),
+        ('BONE','骨架','匹配所选骨架上的同名骨骼'),
+        ('FACE','表情','')), options={'SKIP_SAVE'})
+    owner_name:StringProperty(name='曲线来源', search=binding_sources, options={'SKIP_SAVE'})
+    parameter:StringProperty(name='Shader 参数', description='留空将绑定所有兼容的源参数',
+                             search=binding_parameters, options={'SKIP_SAVE'})
     channel_name:StringProperty(options={'HIDDEN'})
 
     def invoke(self, context, _event):
+        if self.operation == 'BIND_TARGETS':
+            if not self.owner_name:
+                sources = _animation.target_sources(self.identity, self.kind)
+                if len(sources) == 1:
+                    self.owner_name = next(iter(sources))
+            return context.window_manager.invoke_props_dialog(self, title='绑定所选目标')
         if self.operation == 'IMPORT' and not self.action_name:
             return context.window_manager.invoke_props_dialog(self)
         return self.execute(context)
 
-    def draw(self, _context):
-        self.layout.prop_search(self, 'action_name', bpy.data, 'actions', text='源 Action')
+    def draw(self, context):
+        if self.operation == 'BIND_TARGETS':
+            self.layout.prop(self, 'kind', text='绑定类型')
+            self.layout.prop(self, 'owner_name')
+            if self.kind == 'MATERIAL':
+                self.layout.prop(self, 'parameter')
+                self.layout.label(text='参数留空时，绑定源材质中所有兼容的已动画化参数。')
+            self.layout.label(text=f'当前选中 {len(context.selected_objects)} 个对象')
+        else:
+            self.layout.prop_search(self, 'action_name', bpy.data, 'actions', text='源 Action')
 
     def execute(self,context):
         try:
@@ -61,9 +215,31 @@ class EFF_OT_animation(bpy.types.Operator):
                 count=model.add_action_channels(clip,context.selected_objects)
                 if count:
                     self.report({'INFO'},'已将所选对象的 Action 合入当前动画')
+            elif self.operation == 'BIND_TARGETS':
+                if clip is None:
+                    raise ValueError('请先选择动画')
+                if self.kind not in {'MATERIAL', 'SHAPE', 'BONE'}:
+                    raise ValueError('请选择材质、形态键或骨架')
+                sources = model.target_sources(clip.identity, self.kind)
+                name = self.owner_name or (next(iter(sources)) if len(sources) == 1 else '')
+                source = sources.get(name)
+                if source is None:
+                    raise ValueError('请选择此动画中已有曲线的来源')
+                count, skipped = model.bind_selected_targets(
+                    clip, self.kind, source, context.selected_objects, parameter=self.parameter.strip())
+                details = '、'.join(f'{name}（{reason}）' for name, reason in list(skipped.items())[:4])
+                if len(skipped) > 4:
+                    details += f' 等 {len(skipped)} 项'
+                self.report({'INFO'}, f'已绑定 {count} 条曲线' + ('。跳过 ' + details if details else ''))
+            elif self.operation == 'PACKAGE':
+                if clip is None or not clip.enabled:
+                    raise ValueError('请选择已启用的动画')
+                model._addon.add_animation_to_export_list(context, clip)
             elif self.operation=='EDIT':
                 if clip is None:raise ValueError('请先选择动作')
-                model.bind_source_actions(clip.identity)
+                if self.owner_name:
+                    model.focus_target(context, self.kind, self.owner_name)
+                model.bind_source_actions(clip.identity, kind=self.kind, owner_name=self.owner_name)
             elif self.operation=='FIT_RANGE':
                 if clip is None:raise ValueError('请先选择动作')
                 model.fit_clip_range(clip)
@@ -71,16 +247,15 @@ class EFF_OT_animation(bpy.types.Operator):
                 if clip is None:raise ValueError('请先选择动作')
                 identity = clip.identity
                 model.remove_group(identity)
-                for scene in bpy.data.scenes:
-                    commands = scene.eiem_shortcut_commands
-                    for index in reversed(range(len(commands))):
-                        if commands[index].kind == 'ANIMATION' and commands[index].target == identity:
-                            commands.remove(index)
+                remove_animation_references(model, identity)
                 groups=model.all_groups()
                 context.scene.eiem_animation_group=groups[0].identity if groups else ''
             elif self.operation=='REMOVE_CHANNEL':
                 if clip is None:raise ValueError('请先选择动作')
-                model.remove_action_channel(clip.identity,self.kind,self.owner_name,self.channel_name)
+                identity = clip.identity
+                model.remove_action_channel(identity, self.kind, self.owner_name, self.channel_name)
+                if not any(group.identity == identity for group in model.all_groups()):
+                    remove_animation_references(model, identity)
             return {'FINISHED'}
         except (ValueError,IndexError,AttributeError,StopIteration) as error:
             self.report({'ERROR'},str(error));return {'CANCELLED'}
@@ -97,6 +272,8 @@ def draw_clip(layout,context,model,current):
     identity=current.identity
     op=layout.operator('eiem.animation',text='追加所选对象的 Action',icon='ADD')
     op.operation,op.identity='ADD',identity
+    op=layout.operator('eiem.animation',text='绑定所选目标',icon='LINKED')
+    op.operation,op.identity='BIND_TARGETS',identity
     bones=model.bone_group_members(identity)
     materials=model.material_group_members(identity)
     has_shapes=any(member.action and owner.data.shape_keys and model.shape_curves(owner,member)
@@ -118,8 +295,11 @@ def draw_clip(layout,context,model,current):
             layout.prop(member,'game_clock',text=label)
         if game_bones and not member.game_clock:
             layout.label(text='驱动游戏骨骼需要开启「跟随游戏动作」',icon='ERROR')
-        if has_face:
-            layout.prop(member,'face_avatar_path')
+        if owner.type == 'ARMATURE':
+            face_map = model.face_curves(owner, member) if member.action else {}
+            if face_map:
+                layout.label(text=f'{owner.name} · 游戏表情通道：{len(face_map)} 条', icon='SHAPEKEY_DATA')
+            layout.prop(member, 'face_avatar_path')
     if has_material_tracks and uses_game_bones:
         layout.label(text='角色骨骼动画组目前仅支持合播骨骼、表情和形态键。',icon='INFO')
     elif has_shapes and uses_game_bones:
@@ -205,8 +385,16 @@ def draw_animation_panel(layout, context, model):
         layout.label(text='从下方加入要导出的 Action')
     if current:
         draw_clip(layout, context, model, current)
-        op = layout.operator('eiem.animation', text='移出导出列表', icon='REMOVE')
+        draw_targets(layout, model, current)
+        row = layout.row(align=True)
+        if current.enabled:
+            op = row.operator('eiem.animation', text='加入 Mod 包列表', icon='ADD')
+            op.operation, op.identity = 'PACKAGE', current.identity
+        op = row.operator('eiem.animation', text='移除动画配置', icon='REMOVE')
         op.operation, op.identity = 'REMOVE', current.identity
+
+    layout.separator()
+    draw_face_controls(layout, context)
 
     layout.separator()
     header, body = layout.panel('eiem_animation_sources', default_closed=False)
@@ -219,11 +407,89 @@ def draw_animation_panel(layout, context, model):
     model._addon.draw_bone_retargets(layout, context)
 
 
+def draw_face_controls(layout, context):
+    rig = _face_target_armature(context)
+    header, body = layout.panel('eiem_face_controls', default_closed=True)
+    header.label(text='游戏表情通道（关键帧）', icon='SHAPEKEY_DATA')
+    if body is None:
+        return
+    if rig is None:
+        body.label(text='选中角色骨架即可手动添加与 K 帧游戏表情', icon='INFO')
+        return
+    row = body.row(align=True)
+    op = row.operator('eiem.face_control', text='添加通道', icon='ADD')
+    op.operation = 'ADD'
+    op = row.operator('eiem.face_control', text='常用眨眼+口型', icon='PRESET')
+    op.operation = 'ADD_COMMON'
+    props = eiem_vmd_face.rig_face_properties(rig)
+    if props:
+        row = body.row(align=True)
+        op = row.operator('eiem.face_control', text='全部插帧', icon='KEY_HLT')
+        op.operation = 'KEYFRAME_ALL'
+        op = row.operator('eiem.face_control', text='归零', icon='LOOP_BACK')
+        op.operation = 'RESET_ALL'
+        for name, key in props:
+            item = body.row(align=True)
+            item.prop(rig, f'["{key}"]', text=name, slider=True)
+            op = item.operator('eiem.face_control', text='', icon='KEY_HLT')
+            op.operation, op.control_name = 'KEYFRAME', name
+            op = item.operator('eiem.face_control', text='', icon='X')
+            op.operation, op.control_name = 'REMOVE', name
+    else:
+        body.label(text='添加后可拖动 0–1 滑块并插帧导出 faceTracks')
+
+
+def draw_targets(layout, model, clip):
+    identity = clip.identity
+    header, body = layout.panel('eiem_animation_targets', default_closed=True)
+    header.label(text='动画目标')
+    if body is None:
+        return
+    for kind, icon, members in (
+            ('MATERIAL', 'MATERIAL', model.material_group_members(identity)),
+            ('SHAPE', 'SHAPEKEY_DATA', model.group_members(identity)),
+            ('BONE', 'ARMATURE_DATA', model.bone_group_members(identity))):
+        for owner, member in members:
+            caption = owner.name
+            if kind == 'MATERIAL':
+                channel = member.property
+                caption += ' · ' + channel if channel else ''
+                if member.linked_source:
+                    caption += ' ← ' + (member.source_material.name if member.source_material else '源材质已删除')
+            else:
+                channel = ''
+                if member.action:
+                    caption += ' · ' + member.action.name
+            row = body.row(align=True)
+            row.label(text=caption, icon=icon)
+            if kind == 'MATERIAL' and not member.linked_source and channel:
+                op = row.operator('eiem.animation', text='', icon='LINKED')
+                op.operation, op.identity, op.kind = 'BIND_TARGETS', identity, kind
+                op.owner_name, op.parameter = owner.name, channel
+            op = row.operator('eiem.animation', text='', icon='ACTION')
+            op.operation, op.identity, op.kind = 'EDIT', identity, kind
+            op.owner_name = (member.source_material.name if kind == 'MATERIAL'
+                             and member.linked_source and member.source_material else owner.name)
+            op = row.operator('eiem.animation', text='', icon='X')
+            op.operation, op.identity, op.kind = 'REMOVE_CHANNEL', identity, kind
+            op.owner_name, op.channel_name = owner.name, channel
+            if kind == 'BONE' and owner.type == 'ARMATURE' and member.action:
+                for face_name in sorted(model.face_curves(owner, member)):
+                    frow = body.row(align=True)
+                    frow.label(text='  表情 · ' + face_name, icon='SHAPEKEY_DATA')
+                    op = frow.operator('eiem.animation', text='', icon='ACTION')
+                    op.operation, op.identity, op.kind, op.owner_name = 'EDIT', identity, 'FACE', owner.name
+                    op = frow.operator('eiem.animation', text='', icon='X')
+                    op.operation, op.identity, op.kind = 'REMOVE_CHANNEL', identity, 'FACE'
+                    op.owner_name, op.channel_name = owner.name, face_name
+
+
 def register(animation):
     global _animation
     _animation=animation
     EFF_OT_import_vmd.model=animation
     bpy.utils.register_class(EFF_OT_import_vmd)
+    bpy.utils.register_class(EFF_OT_face_control)
     bpy.utils.register_class(EFF_OT_animation)
     bpy.utils.register_class(EFF_UL_animation_sources)
     bpy.utils.register_class(EFF_PT_shape_animation)
@@ -235,4 +501,5 @@ def unregister():
     bpy.utils.unregister_class(EFF_PT_shape_animation)
     bpy.utils.unregister_class(EFF_UL_animation_sources)
     bpy.utils.unregister_class(EFF_OT_animation)
+    bpy.utils.unregister_class(EFF_OT_face_control)
     bpy.utils.unregister_class(EFF_OT_import_vmd)
