@@ -21,7 +21,7 @@ def selection(context, addon, *, selected=None, active=None, companions=None):
         active = context.view_layer.objects.active
     selected = list(selected)
     rigs = {obj for obj in selected if obj.type == 'ARMATURE'}
-    if not rigs or any(not addon.effect_editor.export_roots([obj])
+    if not rigs or any(obj.type != 'CAMERA' and not addon.effect_editor.export_roots([obj])
                        for obj in selected if obj not in rigs):
         return None
     native = {rig for rig in rigs if rig.get('eiem_author_package')

@@ -208,11 +208,11 @@ def read_update_target(addon, destination, animation, effects, has_meshes, has_p
     if not marker.is_file():
         raise ValueError(f'{destination.name} 找不到已导出的 mod.ini。请恢复原目录或先完整导出。')
     previous = exporter.read_export_ini(marker.read_text(encoding='utf-8-sig'))
+    script_version = previous.get('Mod', 'script_version', fallback='')
     expected = (previous.get('Mod', 'format', fallback=''),
-                previous.get('Mod', 'script_version', fallback=''),
                 previous.get('Mod', 'assembly_version', fallback=''),
                 previous.get('Mod', 'controls', fallback='ini'))
-    if expected != ('3', str(exporter.LATEST_INI_SCRIPT_VERSION), '1', 'ini'):
+    if expected != ('3', '1', 'ini') or script_version not in (str(exporter.LATEST_INI_SCRIPT_VERSION), '3'):
         raise ValueError(f'{destination.name} 使用旧格式或旧版 INI 控制。请先完整导出。')
     mod_type = previous.get('Mod', 'type', fallback='')
     if mod_type not in ('', 'effect') or (mod_type == 'effect' and (has_meshes or animation or has_physics)):

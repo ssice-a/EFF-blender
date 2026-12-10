@@ -3,11 +3,13 @@ import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 if __package__:
     from . import eiem_animation, eiem_vmd_face
-    from .eiem_vmd_import import EFF_OT_import_vmd
+    from .eiem_vmd_import import (EFF_OT_batch_retarget_vmd, EFF_OT_extract_overlay_action,
+                                  EFF_OT_import_vmd, EFF_OT_import_vmd_camera)
 else:
     import eiem_animation
     import eiem_vmd_face
-    from eiem_vmd_import import EFF_OT_import_vmd
+    from eiem_vmd_import import (EFF_OT_batch_retarget_vmd, EFF_OT_extract_overlay_action,
+                                 EFF_OT_import_vmd, EFF_OT_import_vmd_camera)
 
 _animation=None
 
@@ -300,6 +302,23 @@ def draw_clip(layout,context,model,current):
             if face_map:
                 layout.label(text=f'{owner.name} · 游戏表情通道：{len(face_map)} 条', icon='SHAPEKEY_DATA')
             layout.prop(member, 'face_avatar_path')
+        elif owner.type == 'CAMERA':
+            cam_box = layout.box()
+            cam_box.label(text=f'{owner.name} · 镜头轨道（script_version=3）', icon='CAMERA_DATA')
+            cam_box.prop(member, 'camera_space')
+            cam_box.prop(member, 'camera_height_ref')
+    if bones:
+        audio_owner, audio_member = bones[0]
+        audio_box = layout.box()
+        audio_box.label(text='配乐 / 语音轨道（script_version=3）', icon='SOUND')
+        audio_box.prop(audio_member, 'audio_path', text='音频文件')
+        if audio_member.audio_path.strip():
+            arow = audio_box.row(align=True)
+            arow.prop(audio_member, 'audio_volume')
+            arow.prop(audio_member, 'audio_offset')
+            arow2 = audio_box.row(align=True)
+            arow2.prop(audio_member, 'audio_mute_bgm')
+            arow2.prop(audio_member, 'audio_master')
     if has_material_tracks and uses_game_bones:
         layout.label(text='角色骨骼动画组目前仅支持合播骨骼、表情和形态键。',icon='INFO')
     elif has_shapes and uses_game_bones:
@@ -403,7 +422,12 @@ def draw_animation_panel(layout, context, model):
         body.template_list('EFF_UL_animation_sources', '', bpy.data, 'actions',
                            context.scene, 'eiem_animation_source_index', rows=5)
         body.operator('eiem.animation', text='合播所选对象的 Action', icon='ADD').operation = 'ATTACH_SELECTED'
-        body.operator(EFF_OT_import_vmd.bl_idname, icon='IMPORT')
+        vmd_row = body.row(align=True)
+        vmd_row.operator(EFF_OT_import_vmd.bl_idname, icon='IMPORT')
+        vmd_row.operator(EFF_OT_import_vmd_camera.bl_idname, icon='CAMERA_DATA')
+        stage_row = body.row(align=True)
+        stage_row.operator(EFF_OT_batch_retarget_vmd.bl_idname, icon='ARMATURE_DATA')
+        stage_row.operator(EFF_OT_extract_overlay_action.bl_idname, icon='MOD_OFFSET')
     model._addon.draw_bone_retargets(layout, context)
 
 
@@ -461,7 +485,7 @@ def draw_targets(layout, model, clip):
                 if member.action:
                     caption += ' · ' + member.action.name
             row = body.row(align=True)
-            row.label(text=caption, icon=icon)
+            row.label(text=caption, icon='CAMERA_DATA' if kind == 'BONE' and owner.type == 'CAMERA' else icon)
             if kind == 'MATERIAL' and not member.linked_source and channel:
                 op = row.operator('eiem.animation', text='', icon='LINKED')
                 op.operation, op.identity, op.kind = 'BIND_TARGETS', identity, kind
@@ -488,7 +512,13 @@ def register(animation):
     global _animation
     _animation=animation
     EFF_OT_import_vmd.model=animation
+    EFF_OT_import_vmd_camera.model=animation
+    EFF_OT_batch_retarget_vmd.model=animation
+    EFF_OT_extract_overlay_action.model=animation
     bpy.utils.register_class(EFF_OT_import_vmd)
+    bpy.utils.register_class(EFF_OT_import_vmd_camera)
+    bpy.utils.register_class(EFF_OT_batch_retarget_vmd)
+    bpy.utils.register_class(EFF_OT_extract_overlay_action)
     bpy.utils.register_class(EFF_OT_face_control)
     bpy.utils.register_class(EFF_OT_animation)
     bpy.utils.register_class(EFF_UL_animation_sources)
@@ -502,4 +532,7 @@ def unregister():
     bpy.utils.unregister_class(EFF_UL_animation_sources)
     bpy.utils.unregister_class(EFF_OT_animation)
     bpy.utils.unregister_class(EFF_OT_face_control)
+    bpy.utils.unregister_class(EFF_OT_extract_overlay_action)
+    bpy.utils.unregister_class(EFF_OT_batch_retarget_vmd)
+    bpy.utils.unregister_class(EFF_OT_import_vmd_camera)
     bpy.utils.unregister_class(EFF_OT_import_vmd)

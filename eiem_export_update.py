@@ -327,9 +327,15 @@ def merge(staging, destination, original_text, format3, exporter,
         if section.startswith('SourceSlots'):
             continue
         if section == 'Constants':
+            param_vars = {
+                previous[s].get('variable', '').strip()
+                for s in previous.sections()
+                if s.startswith('Parameter') and previous[s].get('variable')
+            }
             additions = [(k, v) for k, v in after.items()
                          if k not in before and k.removeprefix('persist ') not in before
-                         and 'persist ' + k not in before]
+                         and 'persist ' + k not in before
+                         and k.removeprefix('persist ') not in param_vars]
             if additions:
                 rows[section] = rows.get(section, '[Constants]\n').rstrip() + '\n' + ''.join(
                     f'{key}={value}\n' for key, value in additions)

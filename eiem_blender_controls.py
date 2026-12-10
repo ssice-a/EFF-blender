@@ -608,8 +608,10 @@ def switch_definition(group):
     values = switch_state_values(group)
     key = validate_switch_key(group.get('eiem_key', ''))
     identity = author_identity(group, bpy.data.collections)
-    imported = group.get('eiem_runtime_switch_variable', '')
-    if imported and any(peer != group and peer.get('eiem_runtime_switch_variable') == imported
+    imported = str(group.get('eiem_runtime_switch_variable', '') or '').strip()
+    if imported and not re.fullmatch(r'\$[A-Za-z_][A-Za-z0-9_]*', imported):
+        raise ValueError('切换组 %s 的 INI 变量名无效（须以 $ 开头且仅含字母/数字/下划线）：%s' % (group.name, imported))
+    if imported and any(peer != group and str(peer.get('eiem_runtime_switch_variable', '') or '').strip() == imported
                         for peer in bpy.data.collections):
         raise ValueError('多个切换组使用同一个 INI 变量：' + imported)
     return group, states, values[defaults[0]], key, imported or '$switch_' + identity
@@ -751,8 +753,13 @@ def plan_shape_controls(objects, include_hotkeys=True):
                     "\r", " ").replace("\n", " ")
                 channel_key = (source_identity, channel_name)
                 existing = by_source_channel.get(channel_key)
+                raw_var = str(control.variable or '').strip()
+                if raw_var and not re.fullmatch(r'\$[A-Za-z_][A-Za-z0-9_]*', raw_var):
+                    raise ValueError(
+                        '形态键 %s 的 INI 变量名无效（须以 $ 开头且仅含字母/数字/下划线）：%s'
+                        % (key.name, raw_var))
                 if existing is None:
-                    variable = control.variable or ("$shape_%s_%s" % (mesh_id, control.identity))
+                    variable = raw_var or ("$shape_%s_%s" % (mesh_id, control.identity))
                     control.variable = variable
                     existing = {
                         "variable": variable,
@@ -763,7 +770,7 @@ def plan_shape_controls(objects, include_hotkeys=True):
                     declarations.append((variable, label, *values))
                 else:
                     variable = existing["variable"]
-                    if control.variable and control.variable != variable:
+                    if raw_var and raw_var != variable:
                         raise ValueError(
                             "同一源 Mesh 的形态键 %s 绑定到不同运行时变量" % channel_name)
                     control.variable = variable

@@ -7,7 +7,7 @@ import sys
 from types import SimpleNamespace
 import bpy
 from mathutils import Matrix, Quaternion, Vector
-from bpy.props import BoolProperty, CollectionProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 if __package__:
     from . import eiem_animation_ui as animation_ui, eiem_vmd_face, eiem_vmd_retarget
 else:
@@ -89,9 +89,9 @@ def group_members(identity):
 def bone_group_members(identity):
     members=[]
     for obj in sorted(bpy.data.objects,key=lambda o:o.name):
-        if obj.type not in {'ARMATURE','EMPTY'}: continue
+        if obj.type not in {'ARMATURE','EMPTY','CAMERA'}: continue
         clips=[c for c in getattr(obj,'eiem_bone_animations',()) if c.identity==identity]
-        if len(clips)>1: raise ValueError('骨架包含重复播放组：'+obj.name)
+        if len(clips)>1: raise ValueError('对象包含重复播放组：'+obj.name)
         if clips: members.append((obj,clips[0]))
     return members
 
@@ -210,7 +210,7 @@ def selected_channel_plan(objects,identity='',source_action=None):
                              action=descriptor[0].action,start=descriptor[2],end=descriptor[3]))
     for obj in dict.fromkeys(objects):
         animation=obj.animation_data
-        if ((obj.type == 'ARMATURE' or eiem_effect_mounts.eligible(obj))
+        if ((obj.type in {'ARMATURE', 'CAMERA'} or eiem_effect_mounts.eligible(obj))
                 and animation and animation.action
                 and (source_action is None or animation.action==source_action)):
             descriptor=current_bone_descriptor(obj)
@@ -550,7 +550,7 @@ def active_clip(context, groups=None):
     if not identity and obj and obj.type=='MESH':
         clips=obj.data.eiem_shape_animations;index=obj.data.eiem_shape_animation_index
         if 0<=index<len(clips) and any(clip.identity==clips[index].identity for clip in groups):return clips[index]
-    if not identity and obj and obj.type in {'ARMATURE','EMPTY'}:
+    if not identity and obj and obj.type in {'ARMATURE','EMPTY','CAMERA'}:
         clips=obj.eiem_bone_animations;index=obj.eiem_bone_animation_index
         if 0<=index<len(clips) and any(clip.identity==clips[index].identity for clip in groups):return clips[index]
     return groups[0] if groups else None
@@ -585,19 +585,24 @@ def current_descriptor(obj, *, allow_external=False):
     return local,found,min(frames),max(frames)
 
 def current_bone_descriptor(obj):
-    if obj.type not in {'ARMATURE','EMPTY'} or (obj.type=='ARMATURE' and not obj.data.bones): raise ValueError(obj.name+' 不是有效骨架/挂点')
+    if obj.type not in {'ARMATURE','EMPTY','CAMERA'} or (obj.type=='ARMATURE' and not obj.data.bones): raise ValueError(obj.name+' 不是有效骨架/挂点/相机')
     animation=obj.animation_data
-    if not animation or not animation.action: raise ValueError(obj.name+'：请先给骨骼变换插入关键帧')
+    if not animation or not animation.action: raise ValueError(obj.name+'：请先给变换插入关键帧')
     local=SimpleNamespace(action=animation.action,
         slot_handle=getattr(getattr(animation,'action_slot',None),'handle',0))
     found=bone_curves(obj,local)
     if obj.type=='ARMATURE':
         found.update({name:[curve] for name,curve in
                       eiem_vmd_face.native_curves(curves(local.action,local.slot_handle,'OBJECT')).items()})
-    if not found: raise ValueError(obj.name+' 的当前 Action 没有骨骼变换曲线')
+    if not found: raise ValueError(obj.name+' 的当前 Action 没有变换曲线')
     frames=[point.co.x for curves_for_bone in found.values()
             for curve in curves_for_bone for point in curve.keyframe_points]
-    if not frames: raise ValueError(obj.name+' 的骨骼动作没有关键帧')
+    if obj.type=='CAMERA' and obj.data and obj.data.animation_data and obj.data.animation_data.action:
+        cam_anim=obj.data.animation_data
+        cam_slot=getattr(getattr(cam_anim,'action_slot',None),'handle',0)
+        for curve in curves(cam_anim.action,cam_slot,'CAMERA'):
+            frames.extend(point.co.x for point in curve.keyframe_points)
+    if not frames: raise ValueError(obj.name+' 的动作没有关键帧')
     return local,found,min(frames),max(frames)
 
 def append_member(obj,identity,descriptor,settings):
@@ -623,9 +628,9 @@ def create_group(objects):
     members=unique_meshes(objects)
     armatures=[];seen=set()
     for obj in objects:
-        if obj.type in {'ARMATURE','EMPTY'} and obj.as_pointer() not in seen:
+        if obj.type in {'ARMATURE','EMPTY','CAMERA'} and obj.as_pointer() not in seen:
             seen.add(obj.as_pointer());armatures.append(obj)
-    if not members and not armatures: raise ValueError('请选择带动画的网格、骨架或挂点 Empty')
+    if not members and not armatures: raise ValueError('请选择带动画的网格、骨架、相机或挂点 Empty')
     # Validate the entire selection before touching any member's settings.
     shape_descriptors=[current_descriptor(o) for o in members]
     bone_descriptors=[current_bone_descriptor(o) for o in armatures]
@@ -666,7 +671,7 @@ def add_bone_members(clip,objects):
     current={o.as_pointer() for o,c in bone_group_members(clip.identity)}
     members=[];seen=set()
     for obj in objects:
-        if obj.type in {'ARMATURE','EMPTY'} and obj.as_pointer() not in current and obj.as_pointer() not in seen:
+        if obj.type in {'ARMATURE','EMPTY','CAMERA'} and obj.as_pointer() not in current and obj.as_pointer() not in seen:
             seen.add(obj.as_pointer());members.append(obj)
     descriptors=[current_bone_descriptor(o) for o in members]
     settings=group_settings(clip);added=[];_syncing=True
@@ -725,7 +730,7 @@ TRANSFORM_PROPERTIES={'location','rotation_quaternion','rotation_euler','scale'}
 
 def bone_curves(obj,clip):
     action_curves=curves(clip.action,clip.slot_handle,'OBJECT')
-    if obj.type=='EMPTY':
+    if obj.type in {'EMPTY','CAMERA'}:
         tracks=[c for c in action_curves if c.data_path in TRANSFORM_PROPERTIES]
         return {'Transform':tracks} if tracks else {}
     by_path={}
@@ -876,6 +881,168 @@ def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids
             sample_rate=int(clip.sample_rate),clock='game' if clip.game_clock else 'eff',face_tracks=face_tracks))
     return result
 
+def _camera_data_slot(obj, clip):
+    if obj.type != 'CAMERA' or not clip.action or not hasattr(clip.action, 'slots'):
+        return None
+    handle = getattr(clip, 'camera_data_slot_handle', 0)
+    if handle:
+        slot = next((s for s in clip.action.slots if s.handle == handle and s.target_id_type == 'CAMERA'), None)
+        if slot is not None:
+            return slot
+    return next((s for s in clip.action.slots if s.target_id_type == 'CAMERA'), None)
+
+
+def _camera_cut_indices(obj, clip, frames):
+    """Detect sample indices i where a CONSTANT camera keyframe switches between frames[i] and frames[i+1]."""
+    all_curves = list(curves(clip.action, clip.slot_handle, 'OBJECT'))
+    cam_slot = _camera_data_slot(obj, clip)
+    if cam_slot is not None:
+        all_curves.extend(curves(clip.action, cam_slot.handle, 'CAMERA'))
+    elif obj.data and obj.data.animation_data and obj.data.animation_data.action:
+        ad = obj.data.animation_data
+        all_curves.extend(curves(ad.action, getattr(getattr(ad, 'action_slot', None), 'handle', 0), 'CAMERA'))
+    intervals = []
+    for curve in all_curves:
+        pts = curve.keyframe_points
+        for i in range(len(pts) - 1):
+            if pts[i].interpolation == 'CONSTANT':
+                intervals.append((pts[i].co.x, pts[i + 1].co.x))
+    if not intervals:
+        return []
+    cuts = []
+    for i in range(len(frames) - 1):
+        f0, f1 = frames[i], frames[i + 1]
+        if any(a - 1e-5 <= f0 < b - 1e-5 and b <= f1 + 1e-5 for a, b in intervals):
+            cuts.append(i)
+    return cuts
+
+
+def export_camera_clips(obj, addon, include_hotkeys=True, *, anchor_rig=None, clips=None, animation_ids=None):
+    """Sample CAMERA object(s) relative to anchor_rig into Unity camera TRS + vertical FOV + hard cuts."""
+    result = []
+    if obj.type != 'CAMERA' or not obj.data:
+        return result
+    scene = bpy.context.scene
+    fps = scene.render.fps / scene.render.fps_base
+    basis = addon.unity_transform_matrix_to_blender_basis()
+    inverse_basis = basis.inverted()
+    cam_flip = Matrix.Diagonal((1.0, 1.0, -1.0, 1.0))
+    for clip in (obj.eiem_bone_animations if clips is None else clips):
+        if not clip.enabled or (animation_ids is not None and clip.identity not in animation_ids):
+            continue
+        if not clip.action:
+            raise ValueError('相机动画缺少 Action：' + clip.label)
+        if clip.end <= clip.start or not math.isfinite(clip.speed) or clip.speed <= 0 or clip.sample_rate < 1:
+            raise ValueError('相机动画范围、采样率或速度无效：' + clip.label)
+        duration = (clip.end - clip.start) / fps
+        count = max(2, math.ceil(duration * clip.sample_rate) + 1)
+        frames = [clip.start + (clip.end - clip.start) * i / (count - 1) for i in range(count)]
+        cam_slot = _camera_data_slot(obj, clip)
+        cam_data_curves = curves(clip.action, cam_slot.handle, 'CAMERA') if cam_slot is not None else []
+        has_near_curve = any(c.data_path == 'clip_start' for c in cam_data_curves)
+
+        original_frame, original_subframe = scene.frame_current, scene.frame_subframe
+        had_obj_anim = obj.animation_data is not None
+        obj_anim = obj.animation_data_create()
+        orig_obj_action, orig_obj_slot = obj_anim.action, getattr(obj_anim, 'action_slot', None)
+        had_cam_anim = obj.data.animation_data is not None
+        cam_anim = obj.data.animation_data_create() if cam_slot is not None else obj.data.animation_data
+        orig_cam_action = cam_anim.action if cam_anim else None
+        orig_cam_slot = getattr(cam_anim, 'action_slot', None) if cam_anim else None
+        transforms, fovs, nears = [], [], ([] if has_near_curve else None)
+        try:
+            obj_anim.action = clip.action
+            if hasattr(clip.action, 'slots'):
+                slot = next((s for s in clip.action.slots
+                             if s.handle == clip.slot_handle and s.target_id_type == 'OBJECT'), None)
+                if slot is None:
+                    raise ValueError('相机动画缺少匹配的 OBJECT 插槽：' + clip.label)
+                obj_anim.action_slot = slot
+            if cam_slot is not None and cam_anim is not None:
+                cam_anim.action = clip.action
+                cam_anim.action_slot = cam_slot
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            for frame in frames:
+                whole = math.floor(frame)
+                scene.frame_set(whole, subframe=frame - whole)
+                depsgraph.update()
+                eval_cam = obj.evaluated_get(depsgraph)
+                anchor_inv = (anchor_rig.evaluated_get(depsgraph).matrix_world.inverted()
+                              if anchor_rig is not None else Matrix.Identity(4))
+                local_blender = anchor_inv @ eval_cam.matrix_world
+                local_unity = inverse_basis @ local_blender @ cam_flip
+                pos, rot, _scale = local_unity.decompose()
+                rot.normalize()
+                sample = (float(pos.x), float(pos.y), float(pos.z),
+                          float(rot.x), float(rot.y), float(rot.z), float(rot.w),
+                          1.0, 1.0, 1.0)
+                if not all(math.isfinite(v) for v in sample):
+                    raise ValueError('相机动画包含无效变换：' + clip.label)
+                transforms.append(sample)
+                fov_deg = max(1.0, min(179.0, float(math.degrees(eval_cam.data.angle_y))))
+                fovs.append(fov_deg)
+                if nears is not None:
+                    nears.append(max(0.005, float(eval_cam.data.clip_start)))
+        finally:
+            obj_anim.action = orig_obj_action
+            if orig_obj_action and orig_obj_slot is not None:
+                obj_anim.action_slot = orig_obj_slot
+            if not had_obj_anim:
+                obj.animation_data_clear()
+            if cam_anim is not None:
+                cam_anim.action = orig_cam_action
+                if orig_cam_action and orig_cam_slot is not None:
+                    cam_anim.action_slot = orig_cam_slot
+                if not had_cam_anim:
+                    obj.data.animation_data_clear()
+            scene.frame_set(original_frame, subframe=original_subframe)
+        cuts = _camera_cut_indices(obj, clip, frames)
+        result.append(dict(
+            id=runtime_identity(clip), _groupIdentity=clip.identity,
+            label=clip.label, key=clip.hotkey if include_hotkeys else '',
+            duration=duration, speed=clip.speed, speedVariable=clip.speed_variable or None,
+            loop=clip.loop, autoplay=clip.autoplay, sample_rate=int(clip.sample_rate),
+            transforms=transforms, fovs=fovs, nears=nears,
+            space=getattr(clip, 'camera_space', 'stage') or 'stage',
+            height_ref=float(getattr(clip, 'camera_height_ref', 0.0) or 0.0),
+            cuts=cuts))
+    return result
+
+
+def collect_audio_tracks(objects, include_hotkeys=True, *, animation_ids=None, exported_groups=None):
+    """Collect attached audio clips from exported EFF_PG_bone_animation members."""
+    import os
+    fps = bpy.context.scene.render.fps / bpy.context.scene.render.fps_base
+    tracks = {}
+    for obj in objects:
+        for clip in getattr(obj, 'eiem_bone_animations', ()):
+            if not clip.enabled:
+                continue
+            if animation_ids is not None and clip.identity not in animation_ids:
+                continue
+            if exported_groups is not None and clip.identity not in exported_groups:
+                continue
+            raw_path = getattr(clip, 'audio_path', '') or ''
+            if not raw_path.strip():
+                continue
+            resolved = bpy.path.abspath(raw_path)
+            if not os.path.isfile(resolved):
+                raise ValueError('动画关联的音频文件不存在：' + resolved)
+            rid = runtime_identity(clip)
+            audio_id = 'Audio' + rid
+            if audio_id in tracks:
+                continue
+            duration = max(0.01, (clip.end - clip.start) / fps)
+            tracks[audio_id] = dict(
+                id=audio_id, sourcePath=resolved, label=(clip.label or rid) + ' 音频',
+                duration=duration, volume=float(getattr(clip, 'audio_volume', 1.0)),
+                offset=float(getattr(clip, 'audio_offset', 0.0)),
+                loop=bool(clip.loop), autoplay=bool(clip.autoplay),
+                mute_game_bgm=bool(getattr(clip, 'audio_mute_bgm', False)),
+                key='', bind_clip=rid, master=bool(getattr(clip, 'audio_master', True)))
+    return list(tracks.values())
+
+
 class EFF_PG_animation_channel(bpy.types.PropertyGroup):
     enabled: BoolProperty(name='参与播放',default=True)
 class EFF_PG_shape_animation(bpy.types.PropertyGroup):
@@ -912,6 +1079,17 @@ class EFF_PG_bone_animation(bpy.types.PropertyGroup):
     autoplay: BoolProperty(name='初始自动播放',default=False,update=sync_settings)
     game_clock: BoolProperty(name='跟随游戏动作',description='按游戏当前动作相位播放骨骼及游戏表情')
     face_avatar_path: StringProperty(name='表情预览 Avatar JSON',subtype='FILE_PATH')
+    camera_space: EnumProperty(name='镜头空间',items=(
+        ('stage','舞台空间（锁定起点）','起始瞬间锁定角色锚点'),
+        ('actor','跟随角色（实时锚点）','每帧跟随角色实时位置与朝向')),default='stage')
+    camera_height_ref: FloatProperty(name='参考身高（米）',default=0.0,min=0.0,soft_max=2.5)
+    camera_data_slot_handle: IntProperty(options={'HIDDEN'})
+    audio_path: StringProperty(name='配乐 / 语音文件',subtype='FILE_PATH',
+                               description='可选 WAV/MP3/FLAC/M4A 音频文件，随该动画同步播放（自动使用 script_version=3）')
+    audio_volume: FloatProperty(name='音频音量',default=1.0,min=0.0,max=2.0)
+    audio_offset: FloatProperty(name='音频偏移（秒）',default=0.0)
+    audio_mute_bgm: BoolProperty(name='播放时静音游戏 BGM',default=False)
+    audio_master: BoolProperty(name='音频为主时钟',default=True)
     speed: FloatProperty(name='默认倍率',default=1,min=.001,update=sync_settings)
     sample_rate: IntProperty(name='采样率',default=60,min=1,update=sync_settings)
     advanced: BoolProperty(name='更多设置',default=False)
@@ -1060,6 +1238,22 @@ def start_preview(context,clip):
                 from .eiem_vmd_import import _write_pose
                 _write_pose(bag.fcurves,obj,[1+duration_frames*i/(count-1) for i in range(count)],facial)
             anim.action=preview;anim.action_slot=slot
+            if obj.type=='CAMERA' and obj.data:
+                member=bone_member_clip(clip.identity,obj)
+                cam_slot=_camera_data_slot(obj,member) if member else None
+                if cam_slot is not None:
+                    cam_curves=curves(member.action,cam_slot.handle,'CAMERA')
+                    if cam_curves:
+                        had_cam=bool(obj.data.animation_data);cam_anim=obj.data.animation_data_create()
+                        saved['members'].append(dict(target=obj.data,action=cam_anim.action,
+                                                     slot=getattr(cam_anim,'action_slot',None),
+                                                     had_animation=had_cam,
+                                                     properties=[('', 'lens', float(obj.data.lens))]))
+                        pslot=preview.slots.new(id_type='CAMERA',name=obj.data.name)
+                        pbag=strip.channelbag(pslot,ensure=True)
+                        for source_curve in cam_curves:
+                            copy_preview_curve(pbag.fcurves,source_curve,clip.start,clip.speed,source_frames)
+                        cam_anim.action=preview;cam_anim.action_slot=pslot
         for material,channels in planned_materials.items():
             properties=[]
             for path in dict.fromkeys(path for path,_ in channels):

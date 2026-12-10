@@ -1555,8 +1555,8 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
         obj["eiem_format3_import"] = True
         obj.eiem_afterimage = parser.getboolean(section, "afterimage", fallback=True)
         scope, material_bindings = modules["author_format3"]._part_material_scope(
-            values, section, source_slots, parser.get("Mod", "assembly_version", fallback="") == "1")
-        obj.eiem_material_scope = "visible" if scope in (None, "legacy") else scope
+            values, section, source_slots, False)
+        obj.eiem_material_scope = "legacy" if scope in (None, "legacy") else scope
         obj["eiem_material_slot"] = int(values.get("material_slot", "0"))
         if scope in (None, "legacy") and material_section:
             obj["eiem_legacy_material_scope"] = True
@@ -5890,8 +5890,9 @@ def register():
         self.pop("eiem_legacy_material_scope", None)
 
     bpy.types.Object.eiem_material_scope = EnumProperty(
-        name="材质覆盖范围", default="visible",
-        items=(("visible", "可见渲染", "专用投影 Renderer 继承原始材质"),
+        name="材质覆盖范围", default="legacy",
+        items=(("legacy", "自动兼容", "同时替换可见与专用投影材质，并保留半透明/透明阴影"),
+               ("visible", "可见渲染", "专用投影 Renderer 继承原始材质"),
                ("shadows", "专用投影", "只覆盖游戏 ShadowsOnly Renderer 的材质"),
                ("all", "全部用途", "覆盖命中网格的所有 Renderer 材质")),
         update=_clear_legacy_material_scope)

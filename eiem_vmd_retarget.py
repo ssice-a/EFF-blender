@@ -116,6 +116,38 @@ def _solve_leg(hip, ankle, thigh_length, calf_length, target, knee_normal, fallb
     return hip + direction * along + bend.normalized() * height, hip + direction * distance
 
 
+def _solve_arm(shoulder, elbow, wrist, upper_len, lower_len, target):
+    toward = target - shoulder
+    dist = toward.length
+    if dist < 1e-6:
+        return elbow, wrist
+    direction = toward / dist
+    max_reach = (upper_len + lower_len) * 0.998
+    min_reach = abs(upper_len - lower_len) + 1e-4
+    clamped = max(min_reach, min(dist, max_reach))
+    bend = (elbow - shoulder) - direction * (elbow - shoulder).dot(direction)
+    if bend.length_squared < 1e-8:
+        bend = direction.orthogonal()
+    along = (clamped * clamped + upper_len * upper_len - lower_len * lower_len) / (2.0 * clamped)
+    height = math.sqrt(max(0.0, upper_len * upper_len - along * along))
+    return shoulder + direction * along + bend.normalized() * height, shoulder + direction * clamped
+
+
+def _smoothstep(edge0, edge1, x):
+    if edge1 == edge0:
+        return 1.0 if x >= edge1 else 0.0
+    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+class RetargetCompensation(NamedTuple):
+    arm_abduct_deg: float = 0.0
+    clavicle_spread_deg: float = 0.0
+    hip_z_offset: float = 0.0
+    foot_ground_clamp: bool = False
+    preserve_hand_contact: bool = False
+
+
 class BodyPlan(NamedTuple):
     mapping: dict
     root: object
@@ -243,7 +275,7 @@ def _root_pose(transforms, origin, center_bind, groove_offset, factor, in_place)
     return root_offset, root_rotation, origin + base_p * factor - removed, base_q
 
 
-def sample_body(motion, plan, bones, frames, factor, in_place, bezier):
+def sample_body(motion, plan, bones, frames, factor, in_place, bezier, compensation=None):
     mapping, root, root_channels, legs, twists, used = plan
     pelvis = bones.get('Bip001_Pelvis')
     spine = bones.get('Bip001_Spine')
@@ -251,17 +283,63 @@ def sample_body(motion, plan, bones, frames, factor, in_place, bezier):
     if 'Bip001_Pelvis' in driven and spine:
         driven.add('Bip001_Spine')  # MMD's torso and hips are siblings.
     driven.update(child for _, child, _, _, _ in twists)
+    comp = compensation if compensation is not None else RetargetCompensation()
+    has_arm_comp = abs(comp.arm_abduct_deg) > 1e-6 or abs(comp.clavicle_spread_deg) > 1e-6
+    has_hand_contact = bool(comp.preserve_hand_contact)
+    has_root_comp = abs(comp.hip_z_offset) > 1e-6 or bool(comp.foot_ground_clamp)
+    if has_arm_comp:
+        for bone_name in ('Bip001_L_UpperArm', 'Bip001_R_UpperArm', 'Bip001_L_Clavicle', 'Bip001_R_Clavicle'):
+            if bone_name in bones:
+                driven.add(bone_name)
+    arm_chains = {}
+    if has_arm_comp or has_hand_contact:
+        for tag, sign in (('L', 1.0), ('R', -1.0)):
+            prefix = f'Bip001_{tag}_'
+            uarm, farm, hand = (bones.get(prefix + j) for j in ('UpperArm', 'Forearm', 'Hand'))
+            if uarm and farm and hand and farm.parent == uarm and hand.parent == farm:
+                mid_f = bones.get(prefix + 'Finger2') or bones.get(prefix + 'Finger1')
+                palm_local = (hand.matrix_local.to_quaternion().inverted() @
+                              ((mid_f.head_local - hand.head_local) * 0.55)
+                              if mid_f else Vector((0.0, 0.0, 0.0)))
+                if palm_local.length < 1e-4:
+                    palm_local = (hand.matrix_local.to_quaternion().inverted() @
+                                  ((hand.head_local - farm.head_local).normalized() * 0.045))
+                arm_chains[tag] = (sign, uarm, farm, hand, palm_local)
+                if has_hand_contact:
+                    driven.update((prefix + 'UpperArm', prefix + 'Forearm', prefix + 'Hand'))
     affected = {bones[name] for name in driven}
     affected.update(b for _, _, _, chain in legs for b in chain[:3])
     affected.update(b for _, _, _, _, targets in twists for _, b in targets)
-    if root_channels:
+    if root_channels or (has_root_comp and root is not None):
         affected.add(root)
     tracks = {bone.name: [] for bone in sorted(affected, key=lambda item: item.name)}
     if not tracks:
         return tracks
     needed = set(affected)
-    for bone in affected:
+    for _, uarm, farm, hand, _ in arm_chains.values():
+        needed.update((uarm, farm, hand))
+    foot_ground_bones = []
+    if comp.foot_ground_clamp and root is not None:
+        for bone_name in ('Bip001_L_Foot', 'Bip001_R_Foot', 'Bip001_L_Toe0', 'Bip001_R_Toe0'):
+            if bone_name in bones:
+                foot_ground_bones.append(bones[bone_name])
+                needed.add(bones[bone_name])
+    for bone in list(needed):
         needed.update(bone.parent_recursive)
+    min_rest_foot_z = min((b.head_local.z for b in foot_ground_bones), default=0.0)
+    arm_comp_angles = {}
+    if abs(comp.arm_abduct_deg) > 1e-6:
+        rad = math.radians(comp.arm_abduct_deg)
+        if 'Bip001_L_UpperArm' in bones:
+            arm_comp_angles[bones['Bip001_L_UpperArm']] = rad
+        if 'Bip001_R_UpperArm' in bones:
+            arm_comp_angles[bones['Bip001_R_UpperArm']] = -rad
+    if abs(comp.clavicle_spread_deg) > 1e-6:
+        rad = math.radians(comp.clavicle_spread_deg)
+        if 'Bip001_L_Clavicle' in bones:
+            arm_comp_angles[bones['Bip001_L_Clavicle']] = rad
+        if 'Bip001_R_Clavicle' in bones:
+            arm_comp_angles[bones['Bip001_R_Clavicle']] = -rad
     ordered = sorted(needed, key=lambda bone: len(bone.parent_recursive))
     parents = {bone: bone.parent for bone in ordered}
     rests = {bone: bone.matrix_local.to_quaternion() for bone in ordered}
@@ -383,6 +461,103 @@ def sample_body(motion, plan, bones, frames, factor, in_place, bezier):
                 if foot_dir.length_squared > 1e-10 and desired_dir.length_squared > 1e-10:
                     foot_target_q = foot_dir.rotation_difference(desired_dir) @ foot_target_q
             aim(foot, foot_target_q @ rests[foot])
+        if arm_comp_angles or (has_hand_contact and 'L' in arm_chains and 'R' in arm_chains):
+            torso_q = source_world.get('Bip001_Spine2', source_world.get('Bip001_Spine', root_rotation))
+            # Evaluate canonical Tda source palm positions in Spine2-local world space
+            # so shoulder anti-clipping fades out cleanly on claps & 2-Bone arm IK matches exact clap contact!
+            src_palms = {}
+            for tag, sign in (('L', 1.0), ('R', -1.0)):
+                prefix = f'Bip001_{tag}_'
+                q_cl = source_world.get(prefix + 'Clavicle', torso_q)
+                q_ua = source_world.get(prefix + 'UpperArm', q_cl)
+                q_fa = source_world.get(prefix + 'Forearm', q_ua)
+                q_ha = source_world.get(prefix + 'Hand', q_fa)
+                p = torso_q @ _position((sign * 0.42, 1.55, 0.02))
+                p = p + q_cl @ _position((sign * 0.9396, -0.2406, 0.0134))
+                p = p + q_ua @ _position((sign * 1.9058, -1.4582, 0.0288))
+                p = p + q_fa @ _position((sign * 1.8153, -1.3787, -0.0415))
+                p = p + q_ha @ _position((sign * 0.5196, -0.3879, -0.0387))
+                src_palms[tag] = p
+            src_palm_vec = (src_palms['R'] - src_palms['L']) * bind_factor
+            src_palm_dist = src_palm_vec.length
+
+            if arm_comp_angles:
+                # Use the ACTUAL torso forward axis (never static base_q, which flips sign on 180-deg turns!)
+                # and fade abduction smoothly to 0 whenever hands approach each other or arms lift away from skirt!
+                abduct_axis = torso_q @ Vector((0, -1, 0))
+                clap_fade = _smoothstep(0.14, 0.34, src_palm_dist)
+                torso_inv = torso_q.inverted()
+                for comp_bone, comp_rad in arm_comp_angles.items():
+                    side_tag = 'L' if '_L_' in comp_bone.name else 'R'
+                    down_fade = 1.0
+                    if side_tag in arm_chains:
+                        _, ua_b, fa_b, _, _ = arm_chains[side_tag]
+                        ua_dir = torso_inv @ (world(fa_b)[0] - world(ua_b)[0]).normalized()
+                        down_fade = _smoothstep(0.15, 0.75, -ua_dir.z)
+                    eff_rad = comp_rad * clap_fade * down_fade
+                    if abs(eff_rad) > 1e-5:
+                        _, cur_world_q = world(comp_bone)
+                        aim(comp_bone, Quaternion(abduct_axis, eff_rad) @ cur_world_q)
+
+            if has_hand_contact and 'L' in arm_chains and 'R' in arm_chains:
+                _, ua_l, fa_l, ha_l, palm_off_l = arm_chains['L']
+                _, ua_r, fa_r, ha_r, palm_off_r = arm_chains['R']
+                wrist_l, hand_q_l = world(ha_l)
+                wrist_r, hand_q_r = world(ha_r)
+                palm_l = wrist_l + hand_q_l @ palm_off_l
+                palm_r = wrist_r + hand_q_r @ palm_off_r
+                tgt_vec = palm_r - palm_l
+                tgt_dist = tgt_vec.length
+                min_palm_sep = 0.024 * (bind_factor / 0.075)
+
+                contact_w = _smoothstep(0.22, 0.09, src_palm_dist)
+                clip_guard = tgt_dist < min_palm_sep and src_palm_dist > tgt_dist + 0.004
+                if contact_w > 1e-4 or clip_guard:
+                    # Prefer ground-truth Tda separation direction so overshooting arms cleanly un-cross!
+                    sep_dir = src_palm_vec.normalized() if src_palm_dist > 1e-3 else (
+                        tgt_vec.normalized() if tgt_dist > 1e-4 else (torso_q @ Vector((-1, 0, 0))))
+                    mid = (palm_l + palm_r) * 0.5
+                    if contact_w > 1e-4:
+                        goal_sep = max(min_palm_sep, src_palm_dist)
+                        w = contact_w
+                    else:
+                        goal_sep = max(min_palm_sep, min(src_palm_dist, min_palm_sep + 0.02))
+                        w = 1.0
+                    desired_l = palm_l.lerp(mid - sep_dir * (goal_sep * 0.5), w)
+                    desired_r = palm_r.lerp(mid + sep_dir * (goal_sep * 0.5), w)
+                    # Clamp per-hand delta so extreme poses never over-stretch arms.
+                    for (tag_c, desired_p, orig_p, orig_w, orig_hq, ua_b, fa_b, ha_b) in (
+                        ('L', desired_l, palm_l, wrist_l, hand_q_l, ua_l, fa_l, ha_l),
+                        ('R', desired_r, palm_r, wrist_r, hand_q_r, ua_r, fa_r, ha_r),
+                    ):
+                        delta = desired_p - orig_p
+                        if delta.length < 1e-5:
+                            continue
+                        if delta.length > 0.14:
+                            delta = delta.normalized() * 0.14
+                        target_wrist = orig_w + delta
+                        sh_p, ua_q = world(ua_b)
+                        el_p, _ = world(fa_b)
+                        s_el, s_wr = _solve_arm(sh_p, el_p, orig_w, offset[fa_b].length,
+                                                offset[ha_b].length, target_wrist)
+                        if (el_p - sh_p).length_squared > 1e-10 and (s_el - sh_p).length_squared > 1e-10:
+                            aim(ua_b, (el_p - sh_p).rotation_difference(s_el - sh_p) @ ua_q)
+                        m_el, m_fa_q = world(fa_b)
+                        m_wr, _ = world(ha_b)
+                        if (m_wr - m_el).length_squared > 1e-10 and (s_wr - m_el).length_squared > 1e-10:
+                            aim(fa_b, (m_wr - m_el).rotation_difference(s_wr - m_el) @ m_fa_q)
+                        aim(ha_b, orig_hq)
+        if root is not None and (abs(comp.hip_z_offset) > 1e-6 or foot_ground_bones):
+            dz = comp.hip_z_offset
+            if foot_ground_bones:
+                cur_min_z = min(world(fb)[0].z + dz for fb in foot_ground_bones)
+                if cur_min_z < min_rest_foot_z:
+                    dz += (min_rest_foot_z - cur_min_z)
+            if abs(dz) > 1e-7:
+                cur_loc, cur_rot = pose[root]
+                parent_q = world(parents[root])[1] if parents[root] else identity
+                root_local_basis = parent_q @ local_rest[root]
+                pose[root] = (cur_loc + root_local_basis.inverted() @ Vector((0.0, 0.0, dz)), cur_rot)
         for bone, output in output_bones:
             loc, q = pose[bone]
             output.append((loc, q.normalized(), unit_scale))

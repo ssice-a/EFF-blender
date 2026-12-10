@@ -46,6 +46,7 @@ class Motion:
     morphs: dict
     ik: dict
     ignored: tuple
+    camera: Track | None = None
 
 
 def read(path):
@@ -103,8 +104,20 @@ def read(path):
         morphs = {name: {frame: value[0] for frame, value in values.items()}
                   for name, values in morphs.items()}
 
+        camera_record = struct.Struct('<If3f3f24sIB')
+        camera_count = read_count(camera_record.size, optional=True)
+        camera_frames = {}
+        for row in camera_record.iter_unpack(take(camera_count * camera_record.size)):
+            frame, distance, px, py, pz, rx, ry, rz, interp, fov, ortho = row
+            if (not all(map(math.isfinite, (distance, px, py, pz, rx, ry, rz)))
+                    or max(interp) > 127 or fov < 1 or fov > 179):
+                raise ValueError('VMD 相机关键帧包含无效数值')
+            camera_frames[frame] = (distance, (px, py, pz), (rx, ry, rz), interp, int(fov), bool(ortho))
+        camera = (Track(*map(tuple, zip(*sorted(camera_frames.items()))))
+                  if camera_frames else None)
+
         ignored = []
-        for label, stride in (('相机', 61), ('灯光', 28), ('阴影', 9)):
+        for label, stride in (('灯光', 28), ('阴影', 9)):
             count = read_count(stride, optional=True)
             if count:
                 ignored.append(label)
@@ -119,11 +132,10 @@ def read(path):
                     ik.setdefault(name, {})[frame] = bool(enabled)
         if stream.tell() != length:
             raise ValueError('VMD 末尾有无法识别的数据')
-        return Motion(model, freeze(bones), freeze(morphs), freeze(ik), tuple(ignored))
+        return Motion(model, freeze(bones), freeze(morphs), freeze(ik), tuple(ignored), camera)
 
 
-def bezier(controls, channel, phase):
-    x1, y1, x2, y2 = (controls[channel + 4 * index] for index in range(4))
+def _solve_bezier(x1, y1, x2, y2, phase):
     if phase in (0, 1) or (x1 == y1 and x2 == y2):
         return phase
 
@@ -139,3 +151,23 @@ def bezier(controls, channel, phase):
         else:
             high = middle
     return axis(y1, y2, (low + high) / 2)
+
+
+def bezier(controls, channel, phase):
+    x1, y1, x2, y2 = (controls[channel + 4 * index] for index in range(4))
+    return _solve_bezier(x1, y1, x2, y2, phase)
+
+
+def camera_bezier(controls, channel, phase):
+    """Evaluate 1 of 6 VMD camera channels (X, Y, Z, Rot, Dist, Fov); layout is [x1, x2, y1, y2]."""
+    base = channel * 4
+    x1, x2, y1, y2 = controls[base], controls[base + 1], controls[base + 2], controls[base + 3]
+    return _solve_bezier(x1, y1, x2, y2, phase)
+
+
+def camera_cuts(track):
+    """Return sorted VMD keyframe numbers where the interval [f_i -> f_{i+1}] is a 1-frame hard cut."""
+    if not track or len(track.frames) < 2:
+        return ()
+    return tuple(track.frames[i] for i in range(len(track.frames) - 1)
+                 if track.frames[i + 1] - track.frames[i] <= 1)

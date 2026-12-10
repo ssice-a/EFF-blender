@@ -1960,5 +1960,369 @@ class NativeExportCoreTests(unittest.TestCase):
             self.assertIn('on=key.press(F8)', merged)
             self.assertNotIn('[RuleDeleted]', merged)
 
+    def test_merge_export_controls_restores_required_parameters_after_disk_stripping(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination, staging = root / 'endmin', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            header = '[Mod]\nformat=3\nid=endmin\ncontrols=ini\nscript_version=2\n'
+            nsfw = (
+                header + '\n'
+                '[PartBra]\nmesh=MeshBra\nvisible=$switch_bra == 1\n\n'
+                '[PartMask]\nmesh=MeshMask\nvisible=$switch_mask == 1\n\n'
+                '[Parameter_switch_bra]\nvariable=$switch_bra\ntype=int\ndefault=0\nmin=0\nmax=1\npersist=true\n\n'
+                '[Parameter_switch_mask]\nvariable=$switch_mask\ntype=int\ndefault=0\nmin=0\nmax=1\npersist=true\n\n'
+                '[KeySwitch1]\nkey=F1\ntype=cycle\n$switch_bra=0,1\nlabel=Bra\n\n'
+                '[KeySwitch2]\nkey=F2\ntype=cycle\n$switch_mask=0,1\nlabel=Mask\n'
+            )
+            # Disk stripped $switch_bra and renumbered mask to KeySwitch1 with edited label.
+            free_disk = (
+                header + '\n'
+                '[PartMask]\nmesh=MeshMask\nvisible=$switch_mask == 1\n\n'
+                '[Parameter_switch_mask]\nvariable=$switch_mask\ntype=int\ndefault=1\nmin=0\nmax=1\npersist=true\n\n'
+                '[KeySwitch1]\nkey=F2\ntype=cycle\n$switch_mask=0,1\nlabel=面具\n'
+            )
+            baseline = {name: raw.rstrip('\n') + '\n' for name, raw in exporter._ini_sections(nsfw).items()
+                        if exporter.is_control_section(name)}
+            for label, scene in (
+                ('with_baseline', {'eiem_export_control_baseline': json.dumps({str(destination): baseline})}),
+                ('without_baseline', {}),
+            ):
+                with self.subTest(case=label):
+                    (destination / 'mod.ini').write_text(free_disk, encoding='utf-8')
+                    (staging / 'mod.ini').write_text(nsfw, encoding='utf-8')
+                    previous = exporter.read_export_ini(free_disk)
+                    exporter.merge_export_controls(staging, destination, scene, previous)
+                    merged = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+                    self.assertIn('Parameter_switch_bra', merged)
+                    self.assertIn('Parameter_switch_mask', merged)
+                    self.assertEqual(merged['Parameter_switch_mask']['default'], '1')
+                    key_sections = [s for s in merged.sections() if s.startswith('Key')]
+                    self.assertEqual(len(key_sections), 2)
+                    by_var = {next(k for k in merged[s] if k.startswith('$')): merged[s] for s in key_sections}
+                    self.assertEqual(by_var['$switch_bra']['key'], 'F1')
+                    self.assertEqual(by_var['$switch_mask']['label'], '面具')
+
+    def test_merge_export_controls_propagates_disk_variable_renames_idempotently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination, staging = root / 'mod', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            header = '[Mod]\nformat=3\nid=mod\ncontrols=ini\nscript_version=2\n'
+            generated = (
+                header + '\n'
+                '[PartBra]\nmesh=MeshBra\nvisible=$switch_bra == 1\nshape.Breast=$shape_abc\n\n'
+                '[AttachEffect1]\nauthor=ResourceEffect1\nvariable=$fx_1\n\n'
+                '[Parameter_switch_bra]\nvariable=$switch_bra\ntype=int\ndefault=0\nmin=0\nmax=1\npersist=true\n\n'
+                '[Parameter_shape_abc]\nvariable=$shape_abc\ndefault=0\nmin=0\nmax=1\nlabel=Breast\n\n'
+                '[Parameter_fx_1]\nvariable=$fx_1\ndefault=1\nmin=0\nmax=1\nlabel=FX\n\n'
+                '[KeySwitch1]\nkey=F1\ntype=cycle\n$switch_bra=0,1\nlabel=Bra\n'
+            )
+            # User renamed both header+variable for switch ($switch_bra -> $bra / [ParameterBra]),
+            # and renamed variable only for shape ($shape_abc -> $breast) and effect ($fx_1 -> $skirt_fx).
+            disk = (
+                header + '\n'
+                '[PartBra]\nmesh=MeshBra\nvisible=$bra == 1\nshape.Breast=$breast\n\n'
+                '[AttachEffect1]\nauthor=ResourceEffect1\nvariable=$skirt_fx\n\n'
+                '[ParameterBra]\nvariable=$bra\ntype=int\ndefault=1\nmin=0\nmax=1\npersist=true\n\n'
+                '[Parameter_shape_abc]\nvariable=$breast\ndefault=0.5\nmin=0\nmax=1\nlabel=Breast\n\n'
+                '[Parameter_fx_1]\nvariable=$skirt_fx\ndefault=0\nmin=0\nmax=1\nlabel=FX\n\n'
+                '[KeySwitch1]\nkey=F1\ntype=cycle\n$bra=0,1\nlabel=Bra\n'
+            )
+            baseline = {name: raw.rstrip('\n') + '\n' for name, raw in exporter._ini_sections(generated).items()
+                        if exporter.is_control_section(name)}
+            scene = {'eiem_export_control_baseline': json.dumps({str(destination): baseline})}
+            (destination / 'mod.ini').write_text(disk, encoding='utf-8')
+            (staging / 'mod.ini').write_text(generated, encoding='utf-8')
+            saved_history = exporter.merge_export_controls(
+                staging, destination, scene, exporter.read_export_ini(disk))
+            first_text = (staging / 'mod.ini').read_text(encoding='utf-8')
+            first_ini = exporter.read_export_ini(first_text)
+            self.assertEqual(first_ini['PartBra']['visible'], '$bra == 1')
+            self.assertEqual(first_ini['PartBra']['shape.Breast'], '$breast')
+            self.assertEqual(first_ini['AttachEffect1']['variable'], '$skirt_fx')
+            self.assertIn('ParameterBra', first_ini)
+            self.assertNotIn('Parameter_switch_bra', first_ini)
+            self.assertEqual(first_ini['ParameterBra']['default'], '1')
+            self.assertEqual(first_ini['KeySwitch1']['$bra'], '0,1')
+
+            # Second export with the saved raw baseline must be idempotent.
+            (destination / 'mod.ini').write_text(first_text, encoding='utf-8')
+            (staging / 'mod.ini').write_text(generated, encoding='utf-8')
+            scene['eiem_export_control_baseline'] = saved_history
+            exporter.merge_export_controls(
+                staging, destination, scene, exporter.read_export_ini(first_text))
+            second_text = (staging / 'mod.ini').read_text(encoding='utf-8')
+            self.assertEqual(second_text, first_text)
+
+    def test_merge_export_controls_resolves_widget_edits_and_uses_imported_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination, staging = root / 'mod', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            header = '[Mod]\nformat=3\nid=mod\ncontrols=ini\nscript_version=2\n'
+            base_param = '[Parameter_switch_a]\nvariable=$switch_a\ntype=int\ndefault=0\nmin=0\nmax=2\npersist=true\n'
+            base_key = '[KeySwitch1]\nkey=F1\ntype=cycle\n$switch_a=0,1,2\nlabel=Outfit\n'
+            base_rule = '[RuleSkirt]\nsource=BoneThigh\ntarget=BoneSkirt\nlimits=0,120\n'
+
+            # 1. Two-way widget edit (disk default=1, Blender default=2) resolves to Blender's value.
+            disk_ini = header + '\n' + base_param.replace('default=0', 'default=1') + '\n' + base_key
+            gen_ini = header + '\n' + base_param.replace('default=0', 'default=2') + '\n' + base_key
+            scene = {'eiem_export_control_baseline': json.dumps({str(destination): {
+                'Parameter_switch_a': base_param, 'KeySwitch1': base_key}})}
+            (destination / 'mod.ini').write_text(disk_ini, encoding='utf-8')
+            (staging / 'mod.ini').write_text(gen_ini, encoding='utf-8')
+            exporter.merge_export_controls(staging, destination, scene, exporter.read_export_ini(disk_ini))
+            merged = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+            self.assertEqual(merged['Parameter_switch_a']['default'], '2')
+
+            # 2. Disk changed cycle Key values without baseline; Parameter default/max reconcile cleanly.
+            disk_cycle = (
+                header + '\n'
+                + base_param.replace('max=2', 'max=1') + '\n'
+                + '[KeySwitch1]\nkey=F1\ntype=cycle\n$switch_a=1,2,3\nlabel=Outfit\n'
+            )
+            gen_cycle = header + '\n' + base_param.replace('max=2', 'max=1') + '\n' + '[KeySwitch1]\nkey=F1\ntype=cycle\n$switch_a=0,1\nlabel=Outfit\n'
+            (destination / 'mod.ini').write_text(disk_cycle, encoding='utf-8')
+            (staging / 'mod.ini').write_text(gen_cycle, encoding='utf-8')
+            exporter.merge_export_controls(staging, destination, {}, exporter.read_export_ini(disk_cycle))
+            merged = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+            self.assertEqual(merged['KeySwitch1']['$switch_a'], '1,2,3')
+            self.assertEqual(merged['Parameter_switch_a']['max'], '3')
+            self.assertIn(merged['Parameter_switch_a']['default'], ('1', '2', '3'))
+
+            # 3. Imported fallback resolves disk Rule edit even when baseline is absent.
+            disk_rule = base_rule.replace('limits=0,120', 'limits=0,135')
+            (destination / 'mod.ini').write_text(header + '\n' + disk_rule, encoding='utf-8')
+            (staging / 'mod.ini').write_text(header + '\n' + base_rule, encoding='utf-8')
+            exporter.merge_export_controls(
+                staging, destination, {}, exporter.read_export_ini(header + '\n' + disk_rule),
+                imported_source=base_rule)
+            self.assertIn('limits=0,135', (staging / 'mod.ini').read_text(encoding='utf-8'))
+
+    def test_merge_export_controls_extra_hotkey_deleted_switch_and_partial_effect_stability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination, staging = root / 'mod', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            header = '[Mod]\nformat=3\nid=mod\ncontrols=ini\nscript_version=2\n'
+            # Case 1: Extra user hotkey [KeyBraAlt] on the same variable stays independent of [KeySwitch1].
+            gen_one = (
+                header + '\n'
+                '[PartA]\nmesh=MeshA\nvisible=$a == 1\n\n'
+                '[Parameter_a]\nvariable=$a\ntype=int\ndefault=0\nmin=0\nmax=1\npersist=true\n\n'
+                '[KeySwitch1]\nkey=F1\ntype=cycle\n$a=0,1\nlabel=A\n'
+            )
+            disk_extra = gen_one + '\n[KeyBraAlt]\nkey=F9\ntype=cycle\n$a=0,1\nlabel=Alt\n'
+            base_one = {n: r.rstrip('\n') + '\n' for n, r in exporter._ini_sections(gen_one).items()
+                        if exporter.is_control_section(n)}
+            (destination / 'mod.ini').write_text(disk_extra, encoding='utf-8')
+            (staging / 'mod.ini').write_text(gen_one, encoding='utf-8')
+            exporter.merge_export_controls(
+                staging, destination,
+                {'eiem_export_control_baseline': json.dumps({str(destination): base_one})},
+                exporter.read_export_ini(disk_extra))
+            merged = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+            self.assertEqual(merged['KeySwitch1']['key'], 'F1')
+            self.assertEqual(merged['KeyBraAlt']['key'], 'F9')
+
+            # Case 2: Blender deletes Switch A (shifting Switch B from KeySwitch2 to KeySwitch1).
+            # Switch A had disk edits but no custom Rule refs -> dropped cleanly, no dangling KeySwitch!
+            base_two_text = (
+                header + '\n'
+                '[PartA]\nmesh=MeshA\nvisible=$a == 1\n\n'
+                '[PartB]\nmesh=MeshB\nvisible=$b == 1\n\n'
+                '[Parameter_a]\nvariable=$a\ntype=int\ndefault=0\nmin=0\nmax=1\npersist=true\n\n'
+                '[Parameter_b]\nvariable=$b\ntype=int\ndefault=0\nmin=0\nmax=1\npersist=true\n\n'
+                '[KeySwitch1]\nkey=F1\ntype=cycle\n$a=0,1\nlabel=A\n\n'
+                '[KeySwitch2]\nkey=F2\ntype=cycle\n$b=0,1\nlabel=B\n'
+            )
+            disk_two = base_two_text.replace('label=A', 'label=A_edit').replace('label=B', 'label=B_edit')
+            gen_only_b = (
+                header + '\n'
+                '[PartB]\nmesh=MeshB\nvisible=$b == 1\n\n'
+                '[Parameter_b]\nvariable=$b\ntype=int\ndefault=0\nmin=0\nmax=1\npersist=true\n\n'
+                '[KeySwitch1]\nkey=F2\ntype=cycle\n$b=0,1\nlabel=B\n'
+            )
+            base_two = {n: r.rstrip('\n') + '\n' for n, r in exporter._ini_sections(base_two_text).items()
+                        if exporter.is_control_section(n)}
+            (destination / 'mod.ini').write_text(disk_two, encoding='utf-8')
+            (staging / 'mod.ini').write_text(gen_only_b, encoding='utf-8')
+            exporter.merge_export_controls(
+                staging, destination,
+                {'eiem_export_control_baseline': json.dumps({str(destination): base_two})},
+                exporter.read_export_ini(disk_two))
+            merged = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+            self.assertNotIn('Parameter_a', merged)
+            self.assertEqual([s for s in merged.sections() if s.startswith('Key')], ['KeySwitch2'])
+            self.assertEqual(merged['KeySwitch2']['label'], 'B_edit')
+            self.assertIn('$b', merged['KeySwitch2'])
+
+            # Case 3: Partial update with only Switch B selected keeps untouched KeySwitch1 ($a) in place!
+            (destination / 'mod.ini').write_text(disk_two, encoding='utf-8')
+            (staging / 'mod.ini').write_text(gen_only_b, encoding='utf-8')
+            exporter.merge_export_controls(
+                staging, destination,
+                {'eiem_export_control_baseline': json.dumps({str(destination): base_two})},
+                exporter.read_export_ini(disk_two), partial=True)
+            merged = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+            self.assertIn('$a', merged['KeySwitch1'])
+            self.assertIn('$b', merged['KeySwitch2'])
+            self.assertEqual(merged['KeySwitch2']['label'], 'B_edit')
+
+    def test_merge_export_controls_preserves_custom_constants_and_deduplicates_parameters(self):
+        from tools.nativepack import author_format3
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination, staging = root / 'mod', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            header = '[Mod]\nformat=3\nid=mod\ncontrols=ini\nscript_version=2\n'
+            # Disk has custom [Constants] variable AND promoted $anim_speed to a [ParameterSpeed].
+            disk = (
+                header + '\n'
+                '[Constants]\n$custom_flag=1\npersist $custom_mode=2\n\n'
+                '[AnimationFlow]\nduration=1\nspeed=1\nspeed_variable=$anim_speed\n\n'
+                '[ParameterSpeed]\nvariable=$anim_speed\ndefault=0.5\nmin=0.1\nmax=2\npersist=false\n\n'
+                '[RuleCustom]\non=key.press(F9)\ndo=$custom_flag = 1 - $custom_flag\n'
+            )
+            gen = (
+                header + '\n'
+                '[Constants]\npersist $anim_speed=1\n\n'
+                '[AnimationFlow]\nduration=1\nspeed=1\nspeed_variable=$anim_speed\n'
+            )
+            (destination / 'mod.ini').write_text(disk, encoding='utf-8')
+            (staging / 'mod.ini').write_text(gen, encoding='utf-8')
+            exporter.merge_export_controls(staging, destination, {}, exporter.read_export_ini(disk))
+            merged = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+            self.assertEqual(merged['Constants']['$custom_flag'], '1')
+            self.assertEqual(merged['Constants']['persist $custom_mode'], '2')
+            self.assertNotIn('$anim_speed', merged['Constants'])
+            self.assertNotIn('persist $anim_speed', merged['Constants'])
+            self.assertEqual(merged['ParameterSpeed']['persist'], 'true')
+            self.assertEqual(merged['ParameterSpeed']['default'], '1')
+            self.assertIn('RuleCustom', merged)
+
+            # export_update.merge also skips adding Constants variables already declared in [Parameter*].
+            disk_param = (
+                header + '\n'
+                '[ParameterBra]\nvariable=$bra\ndefault=1\nmin=0\nmax=1\n'
+            )
+            cand_const = (
+                header + '\n'
+                '[Constants]\npersist $bra=0\n$new_flag=1\n'
+            )
+            (destination / 'mod.ini').write_text(disk_param, encoding='utf-8')
+            (staging / 'mod.ini').write_text(cand_const, encoding='utf-8')
+            exporter.export_update.merge(staging.resolve(), destination.resolve(), disk_param,
+                                         author_format3, exporter, preserve_controls=False)
+            updated = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+            self.assertNotIn('$bra', updated['Constants'])
+            self.assertNotIn('persist $bra', updated['Constants'])
+            self.assertEqual(updated['Constants']['$new_flag'], '1')
+
+    def test_merge_export_controls_and_review_support_script_version_3(self):
+        review_mod = load_module('eiem_export_review_v3_test',
+                                 Path(__file__).with_name('eiem_export_review.py'))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination, staging = root / 'stage_mod', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            disk = (
+                '[Mod]\nformat=3\nassembly_version=1\nid=stage_mod\ncontrols=ini\nscript_version=3\n\n'
+                '[StageMain]\nname=Main\n\n'
+                '[ActorSlot1]\nrole=lead\n\n'
+                '[AudioBgm]\nresource=ResourceAudio1\nduration=10\n'
+            )
+            gen = '[Mod]\nformat=3\nassembly_version=1\nid=stage_mod\ncontrols=ini\nscript_version=2\n'
+            (destination / 'mod.ini').write_text(disk, encoding='utf-8')
+            (staging / 'mod.ini').write_text(gen, encoding='utf-8')
+            exporter.merge_export_controls(staging, destination, {}, exporter.read_export_ini(disk))
+            merged = exporter.read_export_ini((staging / 'mod.ini').read_text(encoding='utf-8'))
+            self.assertEqual(merged['Mod']['script_version'], '3')
+            for section in ('StageMain', 'ActorSlot1', 'AudioBgm'):
+                self.assertIn(section, merged)
+
+            previous, known = review_mod.read_update_target(
+                SimpleNamespace(native_export=exporter), destination, None, [], False, False)
+            self.assertEqual(previous['Mod']['script_version'], '3')
+            self.assertEqual(known, set())
+
+    def test_disk_control_baseline_cache_prevents_conflict_when_blend_not_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            meta_root = root / 'meta'
+            destination, staging = root / 'mod', root / 'staging'
+            destination.mkdir()
+            staging.mkdir()
+            header = '[Mod]\nformat=3\nid=mod\ncontrols=ini\nscript_version=2\n'
+            base_rule = '[RuleSkirt]\nsource=BoneThigh\ntarget=BoneSkirt\nlimits=0,120\n'
+            disk_rule = '[RuleSkirt]\nsource=BoneThigh\ntarget=BoneSkirt\nlimits=0,135\n'
+            with patch.object(exporter.shared_resources, 'metadata_root', return_value=meta_root):
+                exporter._write_disk_control_baseline(destination, {'RuleSkirt': base_rule})
+                loaded, saved_at = exporter._read_disk_control_baseline(destination)
+                self.assertEqual(loaded, {'RuleSkirt': base_rule})
+                self.assertGreater(saved_at, 0.0)
+                (destination / 'mod.ini').write_text(header + '\n' + disk_rule, encoding='utf-8')
+                (staging / 'mod.ini').write_text(header + '\n' + base_rule, encoding='utf-8')
+                fake_scene = SimpleNamespace(get=lambda _key, default=None: default)
+                exporter.merge_export_controls(
+                    staging, destination, fake_scene, exporter.read_export_ini(header + '\n' + disk_rule))
+                self.assertIn('limits=0,135', (staging / 'mod.ini').read_text(encoding='utf-8'))
+
+    def test_blender_controls_rejects_invalid_custom_ini_variable_names(self):
+        fake_bpy = SimpleNamespace(data=SimpleNamespace(collections=(), meshes=()))
+        with patch.dict(sys.modules, {'bpy': fake_bpy}):
+            controls = load_module('eiem_blender_controls_validation_test',
+                                   Path(__file__).with_name('eiem_blender_controls.py'))
+        class FakeCollection(dict):
+            def __init__(self, name, **props):
+                super().__init__(props)
+                self.name = name
+                self.children = []
+                self.objects = []
+        state1 = FakeCollection('S1', eiem_switch_state=True, eiem_state_value=0, eiem_default=True)
+        state2 = FakeCollection('S2', eiem_switch_state=True, eiem_state_value=1)
+        group = FakeCollection('Bra', eiem_switch_group=True, eiem_control_id='0123456789abcdef',
+                               eiem_control_owner='Bra', eiem_key='F1',
+                               eiem_runtime_switch_variable='bra')
+        group.children = [state1, state2]
+        with patch.object(controls, 'validate_switch_key', side_effect=lambda k: k):
+            with self.assertRaisesRegex(ValueError, 'INI 变量名无效'):
+                controls.switch_definition(group)
+            group['eiem_runtime_switch_variable'] = ' $bra '
+            self.assertEqual(controls.switch_definition(group)[4], '$bra')
+
+        key = SimpleNamespace(name='Breast', value=0.0, slider_min=0.0, slider_max=1.0)
+        control = SimpleNamespace(shape='Breast', enabled=True, identity='0123456789abcdef',
+                                  variable='$bad name', label='Breast', default=0.0,
+                                  minimum=0.0, maximum=1.0, automatic=False,
+                                  hotkey_increase='', hotkey_decrease='', hotkey_speed=1.0)
+        class FakeMeshData(dict):
+            __hash__ = object.__hash__
+            def as_pointer(self):
+                return id(self)
+        mesh_data = FakeMeshData(eiem_source='assets/body.mesh', eiem_name='Body',
+                                 eiem_control_id='fedcba9876543210', eiem_control_owner='Mesh')
+        mesh_data.name = 'Mesh'
+        mesh_data.eiem_shape_controls = [control]
+        mesh_data.shape_keys = SimpleNamespace(key_blocks={'Breast': key}, reference_key=object())
+        obj = FakeMeshData()
+        obj.name = 'Mesh'
+        obj.data = mesh_data
+        with patch.object(controls, 'sync_new_shape_controls', lambda _o: None):
+            with self.assertRaisesRegex(ValueError, 'INI 变量名无效'):
+                controls.plan_shape_controls([obj])
+            control.variable = ' $breast '
+            declarations, bindings, _ = controls.plan_shape_controls([obj])
+            self.assertEqual(declarations[0][0], '$breast')
+            self.assertEqual(bindings[obj], ['shape.Breast=$breast'])
+
 if __name__ == '__main__':
     unittest.main()

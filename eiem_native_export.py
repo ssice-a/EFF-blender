@@ -54,7 +54,8 @@ _PUBLISHED_MESH_INPUTS = {}
 _PHYSICS_PAYLOAD_CACHE = {}
 _CONTROL_SECTION = re.compile(r'^\[([A-Za-z0-9_.-]+)\][ \t]*\r?$', re.M)
 _CONTROL_PREFIXES = ('Parameter', 'Action', 'Event', 'Binding', 'UI', 'Rule', 'Transition',
-                     'ClothProfile', 'Dissolve', 'CharacterSurface', 'Key', 'Bone', 'Timeline')
+                     'ClothProfile', 'Dissolve', 'CharacterSurface', 'Key', 'Bone', 'Timeline',
+                     'Audio', 'RigProfile', 'Variant', 'Stage', 'ActorSlot', 'ActorPrefab', 'Contact')
 LATEST_INI_SCRIPT_VERSION = 2
 
 
@@ -677,7 +678,257 @@ def _normalized_ini_section(name, raw):
     }
 
 
-def _merge_control_section(name, base, current, generated):
+_INI_VARIABLE_RE = re.compile(r'\$[A-Za-z_][A-Za-z0-9_]*')
+_WIDGET_CONTROL_PREFIXES = ('Parameter', 'Key')
+
+
+def _disk_control_baseline_path(destination):
+    key = _path_key(Path(destination).resolve())
+    digest = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]
+    return (shared_resources.metadata_root() / 'export-control-baselines' / (digest + '.json')).resolve()
+
+
+def _read_disk_control_baseline(destination):
+    path = _disk_control_baseline_path(destination)
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return None, 0.0
+    if not isinstance(payload, dict) or not isinstance(payload.get('sections'), dict):
+        return None, 0.0
+    return payload['sections'], float(payload.get('saved_at', 0.0) or 0.0)
+
+
+def _write_disk_control_baseline(destination, sections):
+    if not isinstance(sections, dict):
+        return
+    path = _disk_control_baseline_path(destination)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(destination=str(Path(destination).resolve()), saved_at=time.time(), sections=sections)
+        path.write_text(json.dumps(payload, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    except OSError:
+        pass
+
+
+def _is_widget_control_section(name):
+    return name.startswith(_WIDGET_CONTROL_PREFIXES) and not name.startswith('Keyframe')
+
+
+def _rehead_ini_section(raw, new_name):
+    return re.sub(r'^\[[^\]]+\]', f'[{new_name}]', raw, count=1)
+
+
+def _parameter_variable(name, raw):
+    if not name.startswith('Parameter') or not raw:
+        return ''
+    norm = _normalized_ini_section(name, raw)
+    if not norm:
+        return ''
+    variable = norm.get('variable', '').strip()
+    return variable if _INI_VARIABLE_RE.fullmatch(variable) else ''
+
+
+def _key_semantic_id(name, raw):
+    if not name.startswith('Key') or name.startswith('Keyframe') or not raw:
+        return None
+    norm = _normalized_ini_section(name, raw)
+    if not norm:
+        return None
+    variables = [key for key in norm if key.startswith('$') and _INI_VARIABLE_RE.fullmatch(key)]
+    if len(variables) != 1:
+        return None
+    variable = variables[0]
+    kind = norm.get('type', '').strip().lower()
+    if kind in ('cycle', 'press'):
+        return (variable, kind, '')
+    if kind == 'hold':
+        lowered = name.lower()
+        if 'increase' in lowered:
+            direction = 'increase'
+        elif 'decrease' in lowered or 'rease' in lowered:
+            direction = 'decrease'
+        else:
+            direction = norm.get(variable, '').strip()
+        return (variable, kind, direction)
+    return None
+
+
+def _rewrite_ini_variables(raw, rename_map):
+    if not rename_map or not raw:
+        return raw
+    lines = []
+    for line in raw.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith(('#', ';', '[')):
+            lines.append(line)
+        else:
+            lines.append(_INI_VARIABLE_RE.sub(lambda m: rename_map.get(m[0], m[0]), line))
+    return ''.join(lines)
+
+
+def _section_referenced_variables(sections):
+    required = set()
+    anim_speeds = {}
+    anim_sampled = set()
+    effect_vars = set()
+    for name, raw in sections.items():
+        if is_control_section(name) or name in ('Mod', 'Constants'):
+            continue
+        norm = _normalized_ini_section(name, raw)
+        if not norm:
+            continue
+        if name.startswith('Part'):
+            if 'visible' in norm:
+                required.update(_INI_VARIABLE_RE.findall(norm['visible']))
+            for key, value in norm.items():
+                if key.startswith(('shape.', 'source_shape.')) and _INI_VARIABLE_RE.fullmatch(value.strip()):
+                    required.add(value.strip())
+        elif name.startswith(('AttachEffect', 'ReplaceEffect')):
+            variable = norm.get('variable', '').strip()
+            if _INI_VARIABLE_RE.fullmatch(variable):
+                required.add(variable)
+                effect_vars.add(variable)
+        elif name.startswith('Animation'):
+            speed_var = norm.get('speed_variable', '').strip()
+            if _INI_VARIABLE_RE.fullmatch(speed_var):
+                required.add(speed_var)
+                anim_speeds[speed_var] = norm.get('speed', '1').strip()
+            for key, value in norm.items():
+                if key.startswith('track.') and _INI_VARIABLE_RE.fullmatch(value.strip()):
+                    required.add(value.strip())
+                    anim_sampled.add(value.strip())
+        elif name.startswith('MaterialTrack'):
+            variable = norm.get('variable', '').strip()
+            if _INI_VARIABLE_RE.fullmatch(variable):
+                required.add(variable)
+    return required, anim_speeds, anim_sampled, effect_vars
+
+
+def _declared_ini_variables(sections):
+    declared = set()
+    for name, raw in sections.items():
+        if name == 'Constants':
+            norm = _normalized_ini_section(name, raw) or {}
+            for key in norm:
+                var = key[8:] if key.startswith('persist ') else key
+                if _INI_VARIABLE_RE.fullmatch(var):
+                    declared.add(var)
+        elif name.startswith('Parameter'):
+            var = _parameter_variable(name, raw)
+            if var:
+                declared.add(var)
+    return declared
+
+
+def _detect_variable_renames(sections, existing, baseline, previous):
+    gen_param_vars = {name: var for name, raw in sections.items() if (var := _parameter_variable(name, raw))}
+    disk_param_vars = {name: var for name, raw in existing.items() if (var := _parameter_variable(name, raw))}
+    base_param_vars = {name: var for name, raw in baseline.items() if (var := _parameter_variable(name, raw))}
+    disk_declared = _declared_ini_variables(existing)
+    gen_declared = _declared_ini_variables(sections)
+    renames = {}
+
+    for name, old_var in gen_param_vars.items():
+        new_var = disk_param_vars.get(name, '')
+        if not new_var or new_var == old_var:
+            continue
+        if name in base_param_vars and base_param_vars[name] != old_var:
+            continue
+        if old_var in disk_declared or new_var in gen_declared or new_var in renames.values():
+            continue
+        renames[old_var] = new_var
+
+    # Also detect renames when the user renamed both the [Parameter...] section header and its variable,
+    # or renamed an Animation speed_variable / MaterialTrack variable.
+    remaining = {var for var in gen_declared if var not in renames and var not in disk_declared}
+    if remaining and previous is not None:
+        inferred = {}
+        for name, raw in sections.items():
+            if name not in previous:
+                continue
+            norm = _normalized_ini_section(name, raw)
+            if not norm:
+                continue
+            prev_row = previous[name]
+            if name.startswith('Part'):
+                vis_gen = norm.get('visible', '').strip()
+                vis_prev = prev_row.get('visible', '').strip()
+                if vis_gen and vis_prev:
+                    gen_vars = list(dict.fromkeys(_INI_VARIABLE_RE.findall(vis_gen)))
+                    prev_vars = list(dict.fromkeys(_INI_VARIABLE_RE.findall(vis_prev)))
+                    if len(gen_vars) == 1 and len(prev_vars) == 1 and gen_vars[0] in remaining:
+                        if vis_gen.replace(gen_vars[0], prev_vars[0]) == vis_prev:
+                            inferred.setdefault(gen_vars[0], set()).add(prev_vars[0])
+                for key, old_var in norm.items():
+                    if not key.startswith(('shape.', 'source_shape.')) or old_var not in remaining:
+                        continue
+                    new_var = prev_row.get(key, '').strip()
+                    if _INI_VARIABLE_RE.fullmatch(new_var):
+                        inferred.setdefault(old_var, set()).add(new_var)
+            elif name.startswith(('AttachEffect', 'ReplaceEffect', 'MaterialTrack')):
+                old_var = norm.get('variable', '').strip()
+                if old_var in remaining:
+                    new_var = prev_row.get('variable', '').strip()
+                    if _INI_VARIABLE_RE.fullmatch(new_var):
+                        inferred.setdefault(old_var, set()).add(new_var)
+            elif name.startswith('Animation'):
+                for key, old_var in norm.items():
+                    if (key == 'speed_variable' or key.startswith('track.')) and old_var in remaining:
+                        new_var = prev_row.get(key, '').strip()
+                        if _INI_VARIABLE_RE.fullmatch(new_var):
+                            inferred.setdefault(old_var, set()).add(new_var)
+        for old_var, candidates in inferred.items():
+            if len(candidates) != 1:
+                continue
+            new_var = next(iter(candidates))
+            if new_var != old_var and new_var in disk_declared and new_var not in gen_declared and new_var not in renames.values():
+                renames[old_var] = new_var
+    return renames
+
+
+def _merge_fields_raw(current, generated, norm_current, norm_generated, *, base=None, norm_base=None,
+                      allow_widget_resolution=False, section_name=''):
+    def fields(raw):
+        starts = list(re.finditer(r'^([^#;\s\[=][^=\n]*?)[ \t]*=', raw, re.M))
+        return {line[1].strip(): raw[line.start():starts[i + 1].start() if i + 1 < len(starts) else len(raw)]
+                for i, line in enumerate(starts)}
+
+    edited, authored = fields(current), fields(generated)
+    baseline = fields(base) if base is not None else {}
+    prefix = current[:len(current) - sum(map(len, edited.values()))]
+    if prefix and not prefix.endswith('\n'):
+        prefix += '\n'
+    output = [prefix]
+    for field in dict.fromkeys([*edited, *authored]):
+        old, disk, blend = baseline.get(field), edited.get(field), authored.get(field)
+        old_val = norm_base.get(field) if norm_base is not None else None
+        disk_val = norm_current.get(field) if norm_current is not None else None
+        blend_val = norm_generated.get(field) if norm_generated is not None else None
+        if disk == blend or (disk_val is not None and disk_val == blend_val):
+            chosen = disk if disk is not None else blend
+        elif base is None:
+            # No baseline: for widget-owned Parameter/Key sections, preserve disk overrides
+            # while filling in any missing required fields from Blender's generated output.
+            chosen = disk if disk is not None else blend
+        elif disk == old or (disk_val is not None and disk_val == old_val):
+            chosen = blend
+        elif blend == old or (blend_val is not None and blend_val == old_val):
+            chosen = disk
+        elif allow_widget_resolution:
+            # Both disk and Blender explicitly changed the same widget-owned field;
+            # apply Blender's live export value rather than deadlocking the export.
+            chosen = blend
+        else:
+            raise ValueError(f'INI 与 Blender 同时修改了 [{section_name}] 的 {field}')
+        if chosen is not None:
+            if not chosen.endswith('\n'):
+                chosen += '\n'
+            output.append(chosen)
+    return ''.join(output)
+
+
+def _merge_control_section(name, base, current, generated, *, allow_widget_resolution=False):
     if current == generated or current == base:
         return generated
     if generated == base:
@@ -691,33 +942,203 @@ def _merge_control_section(name, base, current, generated):
         return generated
     if norm_generated is not None and norm_base is not None and norm_generated == norm_base:
         return current
-    if base is None or current is None or generated is None:
+    if current is None or generated is None:
+        if base is None:
+            raise ValueError(f'INI 与 Blender 的控制声明冲突：[{name}]')
+        if allow_widget_resolution:
+            return generated
         raise ValueError(f'INI 与 Blender 的控制声明冲突：[{name}]')
+    if base is None:
+        if not allow_widget_resolution:
+            raise ValueError(f'INI 与 Blender 的控制声明冲突：[{name}]')
+        return _merge_fields_raw(current, generated, norm_current, norm_generated,
+                                 allow_widget_resolution=True, section_name=name)
+    return _merge_fields_raw(current, generated, norm_current, norm_generated,
+                             base=base, norm_base=norm_base,
+                             allow_widget_resolution=allow_widget_resolution, section_name=name)
 
-    def fields(raw):
-        starts = list(re.finditer(r'^([^#;\s\[=][^=\n]*?)[ \t]*=', raw, re.M))
-        return {line[1].strip(): raw[line.start():starts[i + 1].start() if i + 1 < len(starts) else len(raw)]
-                for i, line in enumerate(starts)}
 
-    baseline, edited, authored = map(fields, (base, current, generated))
-    prefix = current[:len(current) - sum(map(len, edited.values()))]
-    output = [prefix]
-    for field in dict.fromkeys([*edited, *authored]):
-        old, disk, blend = baseline.get(field), edited.get(field), authored.get(field)
-        old_val = norm_base.get(field) if norm_base is not None else None
-        disk_val = norm_current.get(field) if norm_current is not None else None
-        blend_val = norm_generated.get(field) if norm_generated is not None else None
-        if disk == blend or (disk_val is not None and disk_val == blend_val):
-            chosen = disk if disk is not None else blend
-        elif disk == old or (disk_val is not None and disk_val == old_val):
-            chosen = blend
-        elif blend == old or (blend_val is not None and blend_val == old_val):
-            chosen = disk
+def _set_ini_field(raw, field, value):
+    pattern = r'(?m)^([ \t]*' + re.escape(field) + r'[ \t]*=[ \t]*)[^\r\n]*'
+    updated, count = re.subn(pattern, lambda m: m[1] + str(value), raw, count=1)
+    if count:
+        return updated
+    return raw.rstrip('\n') + f'\n{field}={value}\n'
+
+
+def _reconcile_merged_parameters(sections, generated_rewritten, anim_sampled, anim_speeds, effect_vars):
+    """Keep merged Parameter/Key ranges consistent when combining disk edits with Blender exports."""
+    param_sections = {var: name for name, raw in sections.items() if (var := _parameter_variable(name, raw))}
+    gen_param_sections = {var: name for name, raw in generated_rewritten.items() if (var := _parameter_variable(name, raw))}
+
+    for var, speed in anim_speeds.items():
+        sec = param_sections.get(var)
+        if not sec:
+            continue
+        cur = _normalized_ini_section(sec, sections[sec])
+        if not cur:
+            continue
+        raw = sections[sec]
+        if cur.get('persist', '').lower() not in ('true', '1'):
+            raw = _set_ini_field(raw, 'persist', 'true')
+        try:
+            if float(cur.get('default', '')) != float(speed):
+                raw = _set_ini_field(raw, 'default', speed)
+        except ValueError:
+            raw = _set_ini_field(raw, 'default', speed)
+        sections[sec] = raw
+
+    for var in anim_sampled:
+        sec = param_sections.get(var)
+        gen_sec = gen_param_sections.get(var)
+        if not sec or not gen_sec:
+            continue
+        cur = _normalized_ini_section(sec, sections[sec])
+        gen = _normalized_ini_section(gen_sec, generated_rewritten[gen_sec])
+        if not cur or not gen or 'min' not in cur or 'max' not in cur or 'min' not in gen or 'max' not in gen:
+            continue
+        try:
+            cur_min, cur_max = float(cur['min']), float(cur['max'])
+            gen_min, gen_max = float(gen['min']), float(gen['max'])
+        except ValueError:
+            continue
+        raw = sections[sec]
+        if cur_min > gen_min:
+            raw = _set_ini_field(raw, 'min', gen['min'])
+        if cur_max < gen_max:
+            raw = _set_ini_field(raw, 'max', gen['max'])
+        sections[sec] = raw
+
+    for var in effect_vars:
+        sec = param_sections.get(var)
+        if not sec:
+            continue
+        cur = _normalized_ini_section(sec, sections[sec])
+        if not cur:
+            continue
+        raw = sections[sec]
+        if cur.get('min') != '0':
+            raw = _set_ini_field(raw, 'min', '0')
+        if cur.get('max') != '1':
+            raw = _set_ini_field(raw, 'max', '1')
+        try:
+            if float(cur.get('default', '1')) not in (0.0, 1.0):
+                raw = _set_ini_field(raw, 'default', '1')
+        except ValueError:
+            raw = _set_ini_field(raw, 'default', '1')
+        sections[sec] = raw
+
+    # Reconcile cycle Key bindings with their Parameter default/min/max when cross-source merge diverged.
+    for name, raw in list(sections.items()):
+        if not name.startswith('Key') or name.startswith('Keyframe'):
+            continue
+        norm = _normalized_ini_section(name, raw)
+        if not norm or norm.get('type', '').strip().lower() != 'cycle':
+            continue
+        variables = [k for k in norm if k.startswith('$') and _INI_VARIABLE_RE.fullmatch(k)]
+        if len(variables) != 1:
+            continue
+        var = variables[0]
+        p_sec = param_sections.get(var)
+        if not p_sec:
+            continue
+        p_norm = _normalized_ini_section(p_sec, sections[p_sec])
+        if not p_norm or 'default' not in p_norm:
+            continue
+        try:
+            values = [float(v.strip()) for v in norm[var].split(',') if v.strip()]
+            default_val = float(p_norm['default'])
+        except ValueError:
+            continue
+        if not values:
+            continue
+        p_raw = sections[p_sec]
+        if 'min' in p_norm:
+            try:
+                if float(p_norm['min']) > min(values):
+                    p_raw = _set_ini_field(p_raw, 'min', format(min(values), '.17g'))
+            except ValueError:
+                pass
+        if 'max' in p_norm:
+            try:
+                if float(p_norm['max']) < max(values):
+                    p_raw = _set_ini_field(p_raw, 'max', format(max(values), '.17g'))
+            except ValueError:
+                pass
+        if default_val not in values:
+            gen_sec = gen_param_sections.get(var)
+            gen_norm = _normalized_ini_section(gen_sec, generated_rewritten[gen_sec]) if gen_sec else None
+            fallback = None
+            if gen_norm and 'default' in gen_norm:
+                try:
+                    cand = float(gen_norm['default'])
+                    if cand in values:
+                        fallback = gen_norm['default']
+                except ValueError:
+                    pass
+            if fallback is None:
+                fallback = format(values[0], '.17g')
+            p_raw = _set_ini_field(p_raw, 'default', fallback)
+        sections[p_sec] = p_raw
+
+    # Keep every Parameter's default within [min, max] if bounds exist.
+    for var, p_sec in param_sections.items():
+        p_norm = _normalized_ini_section(p_sec, sections[p_sec])
+        if not p_norm or 'default' not in p_norm or 'min' not in p_norm or 'max' not in p_norm:
+            continue
+        try:
+            low, high, default_val = float(p_norm['min']), float(p_norm['max']), float(p_norm['default'])
+        except ValueError:
+            continue
+        if low <= default_val <= high or low > high:
+            continue
+        clamped = min(max(default_val, low), high)
+        sections[p_sec] = _set_ini_field(sections[p_sec], 'default', format(clamped, '.17g'))
+
+
+def _merge_constants_section(sections, previous, var_renames, anim_speeds):
+    param_vars = {var for name, raw in sections.items() if (var := _parameter_variable(name, raw))}
+    cur_rows = {}
+    if 'Constants' in sections:
+        cur_ini = read_export_ini(sections['Constants'])
+        if 'Constants' in cur_ini:
+            for key, value in cur_ini['Constants'].items():
+                var = key[8:] if key.startswith('persist ') else key
+                if var in param_vars:
+                    continue
+                cur_rows[var] = (key, value)
+    if previous is not None and 'Constants' in previous:
+        for key, value in previous['Constants'].items():
+            persist = key.startswith('persist ')
+            raw_var = key[8:] if persist else key
+            var = var_renames.get(raw_var, raw_var)
+            if not _INI_VARIABLE_RE.fullmatch(var):
+                continue
+            if var in param_vars or var in anim_speeds or var in cur_rows:
+                continue
+            out_key = ('persist ' if persist else '') + var
+            cur_rows[var] = (out_key, value)
+    for var, speed in anim_speeds.items():
+        if var not in param_vars:
+            cur_rows[var] = ('persist ' + var, speed)
+    if cur_rows:
+        block = '[Constants]\n' + ''.join(f'{k}={v}\n' for k, v in cur_rows.values())
+        if 'Constants' in sections:
+            sections['Constants'] = block
         else:
-            raise ValueError(f'INI 与 Blender 同时修改了 [{name}] 的 {field}')
-        if chosen is not None:
-            output.append(chosen)
-    return ''.join(output)
+            rebuilt = {}
+            inserted = False
+            for key, value in sections.items():
+                rebuilt[key] = value
+                if key == 'Mod' and not inserted:
+                    rebuilt['Constants'] = block
+                    inserted = True
+            if not inserted:
+                rebuilt['Constants'] = block
+            sections.clear()
+            sections.update(rebuilt)
+    else:
+        sections.pop('Constants', None)
 
 
 def merge_export_controls(staging, destination, scene, previous, imported_source='', *,
@@ -731,17 +1152,154 @@ def merge_export_controls(staging, destination, scene, previous, imported_source
                  if is_control_section(name)}
     history = json.loads(scene.get('eiem_export_control_baseline', '{}')) if scene is not None else {}
     baseline = _history_lookup(history, destination)
+    if scene is not None and not isinstance(scene, dict):
+        disk_base, disk_saved_at = _read_disk_control_baseline(destination)
+        if disk_base is not None:
+            use_disk = baseline is None
+            if not use_disk:
+                try:
+                    import bpy
+                    blend_path = getattr(bpy.data, 'filepath', '')
+                    if blend_path and Path(blend_path).is_file():
+                        use_disk = disk_saved_at > Path(blend_path).stat().st_mtime
+                except Exception:
+                    pass
+            if use_disk:
+                baseline = disk_base
     if baseline is None:
         baseline = _renamed_history_entry(history, destination, scene, previous) or {}
     if previous:
         version = previous.get('Mod', 'script_version', fallback='')
-        if version not in ('', '1', str(LATEST_INI_SCRIPT_VERSION)):
+        if version not in ('', '1', str(LATEST_INI_SCRIPT_VERSION), '3'):
             raise ValueError('输出目录使用了不支持的 INI 脚本版本：' + version)
         legacy = not version
         existing = _ini_sections((destination / 'mod.ini').read_text(encoding='utf-8-sig'))
-        for name, raw in existing.items():
+        if version == '3' and 'Mod' in sections:
+            sections['Mod'] = re.sub(r'(?m)^([ \t]*script_version[ \t]*=[ \t]*)2[ \t]*$', r'\g<1>3', sections['Mod'])
+
+        var_renames = _detect_variable_renames(sections, existing, baseline, previous)
+        if var_renames:
+            for sec_name in list(sections):
+                sections[sec_name] = _rewrite_ini_variables(sections[sec_name], var_renames)
+        baseline_working = {
+            sec_name: _rewrite_ini_variables(raw, var_renames) if var_renames else raw
+            for sec_name, raw in baseline.items()
+        }
+        generated_rewritten = {
+            sec_name: raw.rstrip('\n') + '\n'
+            for sec_name, raw in sections.items()
+            if is_control_section(sec_name)
+        }
+
+        # Build unique semantic lookup maps for Parameter* and Key* sections so renumbering
+        # or renaming a section header does not collide unrelated bindings.
+        gen_param_by_var = {}
+        for sec_name, raw in sections.items():
+            var = _parameter_variable(sec_name, raw)
+            if var:
+                gen_param_by_var[var] = sec_name
+        base_param_by_var = {}
+        for sec_name, raw in baseline_working.items():
+            var = _parameter_variable(sec_name, raw)
+            if var:
+                base_param_by_var[var] = sec_name
+
+        def _unique_key_map(source_sections):
+            counts, mapping = {}, {}
+            for sec_name, raw in source_sections.items():
+                sem = _key_semantic_id(sec_name, raw)
+                if sem is None:
+                    continue
+                counts[sem] = counts.get(sem, 0) + 1
+                mapping[sem] = sec_name
+            return {sem: sec_name for sem, sec_name in mapping.items() if counts[sem] == 1}
+
+        gen_key_by_sem = _unique_key_map(sections)
+        base_key_by_sem = _unique_key_map(baseline_working)
+
+        matched_base_names = set()
+        consumed_gen_params = set()
+        consumed_gen_keys = set()
+
+        # Pre-claim exact-name Key* matches first, then unique semantic matches so extra user
+        # hotkeys on the same variable stay independent and untouched disk KeySwitch* names stay stable.
+        exact_key_targets = {}
+        semantic_key_targets = {}
+        for sec_name, raw in existing.items():
+            if not sec_name.startswith('Key') or sec_name.startswith('Keyframe') or sec_name not in sections:
+                continue
+            disk_raw = _rewrite_ini_variables(raw, var_renames) if var_renames else raw
+            disk_sem = _key_semantic_id(sec_name, disk_raw)
+            same_name_sem = _key_semantic_id(sec_name, sections[sec_name])
+            if disk_sem is None or same_name_sem is None or disk_sem == same_name_sem:
+                exact_key_targets[sec_name] = sec_name
+                consumed_gen_keys.add(sec_name)
+        for sec_name, raw in existing.items():
+            if (not sec_name.startswith('Key') or sec_name.startswith('Keyframe') or
+                    sec_name in exact_key_targets):
+                continue
+            disk_raw = _rewrite_ini_variables(raw, var_renames) if var_renames else raw
+            disk_sem = _key_semantic_id(sec_name, disk_raw)
+            if disk_sem is None:
+                continue
+            candidate = gen_key_by_sem.get(disk_sem)
+            if candidate is not None and candidate not in consumed_gen_keys:
+                semantic_key_targets[sec_name] = candidate
+                consumed_gen_keys.add(candidate)
+
+        def _imported_fallback(sec_name):
+            if sec_name not in imported:
+                return None
+            raw_imp = imported[sec_name].rstrip('\n') + '\n'
+            return _rewrite_ini_variables(raw_imp, var_renames) if var_renames else raw_imp
+
+        def _next_free_section(prefix):
+            stem = re.sub(r'\d+$', '', prefix) or 'Custom'
+            suffix = 1
+            while f'{stem}{suffix}' in sections or f'{stem}{suffix}' in existing:
+                suffix += 1
+            return f'{stem}{suffix}'
+
+        # Collect variables referenced by surviving non-widget disk sections (e.g. handwritten
+        # [Rule*]/[Action*]/[Binding*]) and handwritten custom [Key*] sections so deleting a
+        # Blender switch never orphans them with an undeclared variable.
+        custom_disk_refs = set()
+        for sec_name, raw in existing.items():
+            if not is_control_section(sec_name):
+                continue
+            disk_raw = _rewrite_ini_variables(raw, var_renames) if var_renames else raw
+            if not _is_widget_control_section(sec_name):
+                if sec_name in baseline_working and sec_name not in sections and not partial:
+                    continue
+                custom_disk_refs.update(_INI_VARIABLE_RE.findall(disk_raw))
+            elif sec_name.startswith('Key') and not sec_name.startswith('Keyframe'):
+                if sec_name in exact_key_targets or sec_name in semantic_key_targets:
+                    continue
+                disk_sem = _key_semantic_id(sec_name, disk_raw)
+                base_candidate = base_key_by_sem.get(disk_sem) if disk_sem is not None else None
+                is_from_base = (
+                    (sec_name in baseline_working and
+                     _key_semantic_id(sec_name, baseline_working[sec_name]) in (None, disk_sem)) or
+                    (base_candidate is not None and base_candidate not in exact_key_targets and
+                     base_candidate not in semantic_key_targets)
+                )
+                if not is_from_base and disk_sem is not None:
+                    custom_disk_refs.add(disk_sem[0])
+
+        # Process matched Key* sections before unmatched Key* sections so moving a renamed/partial
+        # generated Key* to its disk section name frees its old slot for untouched disk keys.
+        ordered_existing = [
+            (name, existing[name]) for name in existing
+            if name in exact_key_targets or name in semantic_key_targets
+        ] + [
+            (name, existing[name]) for name in existing
+            if name not in exact_key_targets and name not in semantic_key_targets
+        ]
+
+        for name, raw in ordered_existing:
             if not is_control_section(name):
                 continue
+            disk_raw = _rewrite_ini_variables(raw, var_renames) if var_renames else raw
             if name in removed_sample_rules and name not in sections:
                 imp = imported.get(name, '')
                 if (raw.rstrip() != imp.rstrip() and
@@ -749,30 +1307,198 @@ def merge_export_controls(staging, destination, scene, previous, imported_source
                          _normalized_ini_section(name, raw) != _normalized_ini_section(name, imp))):
                     raise ValueError(f'INI 在导入后修改了 [{name}]，无法随停用的材质动画删除。')
                 continue
+
+            # Semantic matching for Parameter* sections by variable name.
+            if name.startswith('Parameter'):
+                disk_var = _parameter_variable(name, disk_raw)
+                gen_name = name if name in sections and _parameter_variable(name, sections[name]) == disk_var else (
+                    gen_param_by_var.get(disk_var) if disk_var else (name if name in sections else None))
+                base_candidate = base_param_by_var.get(disk_var) if disk_var else None
+                if base_candidate in matched_base_names:
+                    base_candidate = None
+                base_name = (name if name in baseline_working and name not in matched_base_names and
+                             (_parameter_variable(name, baseline_working[name]) in ('', disk_var))
+                             else base_candidate)
+                if gen_name and gen_name in sections and gen_name not in consumed_gen_params:
+                    consumed_gen_params.add(gen_name)
+                    if base_name:
+                        matched_base_names.add(base_name)
+                    base_raw = baseline_working.get(base_name) if base_name else None
+                    if base_raw is None:
+                        base_raw = _imported_fallback(name)
+                    target_name = name
+                    if gen_name != target_name:
+                        gen_raw = _rehead_ini_section(sections[gen_name].rstrip('\n') + '\n', target_name)
+                        base_for_merge = _rehead_ini_section(base_raw, target_name) if base_raw is not None else None
+                    else:
+                        gen_raw = sections[gen_name].rstrip('\n') + '\n'
+                        base_for_merge = base_raw
+                    merged = _merge_control_section(
+                        target_name, base_for_merge, disk_raw.rstrip('\n') + '\n', gen_raw,
+                        allow_widget_resolution=True)
+                    if gen_name != target_name:
+                        sections.pop(gen_name, None)
+                    if merged is None:
+                        sections.pop(target_name, None)
+                    else:
+                        sections[target_name] = merged
+                    continue
+                if base_name is not None:
+                    matched_base_names.add(base_name)
+                    if partial:
+                        target_name = _next_free_section(name) if name in sections else name
+                        sections[target_name] = (
+                            _rehead_ini_section(disk_raw.rstrip('\n') + '\n', target_name)
+                            if target_name != name else disk_raw)
+                        generated[base_name] = baseline[base_name]
+                        continue
+                    if disk_var and disk_var in custom_disk_refs:
+                        target_name = _next_free_section(name) if name in sections else name
+                        sections[target_name] = (
+                            _rehead_ini_section(disk_raw.rstrip('\n') + '\n', target_name)
+                            if target_name != name else disk_raw)
+                        continue
+                    base_for_merge = (_rehead_ini_section(baseline_working[base_name], name)
+                                      if base_name != name else baseline_working[base_name])
+                    _merge_control_section(
+                        name, base_for_merge, disk_raw.rstrip('\n') + '\n', None,
+                        allow_widget_resolution=True)
+                    continue
+                if name in sections:
+                    # Handwritten custom Parameter* whose section name collides with a different generated Parameter*.
+                    target_name = _next_free_section(name)
+                    sections[target_name] = _rehead_ini_section(disk_raw.rstrip('\n') + '\n', target_name)
+                    continue
+
+            # Semantic matching for Key* sections by bound (variable, type, direction).
+            if name.startswith('Key') and not name.startswith('Keyframe'):
+                disk_sem = _key_semantic_id(name, disk_raw)
+                gen_name = exact_key_targets.get(name) or semantic_key_targets.get(name)
+                base_candidate = base_key_by_sem.get(disk_sem) if disk_sem is not None else None
+                if base_candidate in matched_base_names:
+                    base_candidate = None
+                base_name = (
+                    (gen_name if gen_name in baseline_working and gen_name not in matched_base_names and
+                     (_key_semantic_id(gen_name, baseline_working[gen_name]) in (None, disk_sem)) else None)
+                    or (name if name in baseline_working and name not in matched_base_names and
+                        (_key_semantic_id(name, baseline_working[name]) in (None, disk_sem)) else None)
+                    or base_candidate
+                )
+
+                if gen_name is not None:
+                    if base_name:
+                        matched_base_names.add(base_name)
+                    base_raw = baseline_working.get(base_name) if base_name else None
+                    if base_raw is None:
+                        base_raw = _imported_fallback(name)
+                    # Keep the disk section name when it is free (e.g. custom [KeyBra] or partial update),
+                    # otherwise follow Blender's target slot (e.g. FREE KeySwitch1 -> NSFW KeySwitch3).
+                    target_name = name if (name == gen_name or name not in sections) else gen_name
+                    disk_for_merge = (_rehead_ini_section(disk_raw.rstrip('\n') + '\n', target_name)
+                                      if target_name != name else disk_raw.rstrip('\n') + '\n')
+                    gen_for_merge = (_rehead_ini_section(sections[gen_name].rstrip('\n') + '\n', target_name)
+                                     if target_name != gen_name else sections[gen_name].rstrip('\n') + '\n')
+                    base_for_merge = (_rehead_ini_section(base_raw, target_name)
+                                      if base_raw is not None and base_name != target_name else base_raw)
+                    merged = _merge_control_section(
+                        target_name, base_for_merge, disk_for_merge, gen_for_merge,
+                        allow_widget_resolution=True)
+                    if gen_name != target_name:
+                        sections.pop(gen_name, None)
+                    if merged is None:
+                        sections.pop(target_name, None)
+                    else:
+                        sections[target_name] = merged
+                    continue
+                if base_name is not None:
+                    matched_base_names.add(base_name)
+                    if partial:
+                        target_name = _next_free_section(name) if name in sections else name
+                        sections[target_name] = (
+                            _rehead_ini_section(disk_raw.rstrip('\n') + '\n', target_name)
+                            if target_name != name else disk_raw)
+                        generated[base_name] = baseline[base_name]
+                        continue
+                    if disk_sem and disk_sem[0] in custom_disk_refs:
+                        target_name = _next_free_section(name) if name in sections else name
+                        sections[target_name] = (
+                            _rehead_ini_section(disk_raw.rstrip('\n') + '\n', target_name)
+                            if target_name != name else disk_raw)
+                        continue
+                    base_for_merge = (_rehead_ini_section(baseline_working[base_name], name)
+                                      if base_name != name else baseline_working[base_name])
+                    _merge_control_section(
+                        name, base_for_merge, disk_raw.rstrip('\n') + '\n', None,
+                        allow_widget_resolution=True)
+                    continue
+                if name in sections:
+                    # Disk has a distinct handwritten custom Key* whose positional name collides with a generated Key*.
+                    target_name = _next_free_section(name)
+                    sections[target_name] = _rehead_ini_section(disk_raw.rstrip('\n') + '\n', target_name)
+                    continue
+
+            if name in baseline_working:
+                matched_base_names.add(name)
             if partial and name not in sections:
-                sections[name] = raw
+                sections[name] = disk_raw
                 if name in baseline:
                     generated[name] = baseline[name]
                 continue
             if (legacy and name not in sections and name not in baseline and name not in imported
                     and re.fullmatch(r'(?:RuleShortcut|ActionShortcut|EventShortcut|EventSwitch|KeySwitch)[0-9]+', name)):
                 raise ValueError(f'旧版 [{name}] 无法与新的导出范围对应。请先导入原 Mod，或导出到新目录。')
-            if name not in sections and name not in baseline:
-                sections[name] = raw
+            if name not in sections and name not in baseline_working:
+                sections[name] = disk_raw
                 continue
-            merged = _merge_control_section(name, baseline.get(name), raw.rstrip('\n') + '\n',
-                                             sections[name].rstrip('\n') + '\n' if name in sections else None)
+            base_raw = baseline_working.get(name)
+            if base_raw is None:
+                base_raw = _imported_fallback(name)
+            merged = _merge_control_section(
+                name, base_raw, disk_raw.rstrip('\n') + '\n',
+                sections[name].rstrip('\n') + '\n' if name in sections else None,
+                allow_widget_resolution=_is_widget_control_section(name))
             if merged is None:
                 sections.pop(name, None)
             else:
                 sections[name] = merged
-        for name in baseline.keys() - existing.keys():
+
+        required_vars, anim_speeds, anim_sampled, effect_vars = _section_referenced_variables(sections)
+        disk_declared_vars = _declared_ini_variables(existing)
+        if var_renames:
+            disk_declared_vars = {var_renames.get(v, v) for v in disk_declared_vars}
+
+        for name in baseline_working.keys() - matched_base_names:
+            if name in existing:
+                continue
             if partial and name not in generated:
                 generated[name] = baseline[name]
                 continue
-            merged = _merge_control_section(name, baseline[name], None, generated.get(name))
+            gen_raw = sections.get(name)
+            if gen_raw is not None:
+                # Never drop a Blender-generated declaration that non-control sections still require.
+                if name.startswith('Parameter'):
+                    var = _parameter_variable(name, gen_raw)
+                    if var and var in required_vars:
+                        continue
+                elif name.startswith('Key') and not name.startswith('Keyframe'):
+                    sem = _key_semantic_id(name, gen_raw)
+                    if sem and sem[0] in required_vars and sem[0] not in disk_declared_vars:
+                        continue
+                elif name.startswith('RuleMaterialSample_'):
+                    norm = _normalized_ini_section(name, gen_raw) or {}
+                    match = re.fullmatch(r'animation\.sampled\(\s*(\$[A-Za-z_][A-Za-z0-9_]*)\s*\)',
+                                         norm.get('when', ''))
+                    if match and match[1] in anim_sampled:
+                        continue
+            merged = _merge_control_section(
+                name, baseline_working[name], None,
+                gen_raw.rstrip('\n') + '\n' if gen_raw is not None else None,
+                allow_widget_resolution=_is_widget_control_section(name))
             if merged is None:
                 sections.pop(name, None)
+
+        _merge_constants_section(sections, previous, var_renames, anim_speeds)
+        _reconcile_merged_parameters(sections, generated_rewritten, anim_sampled, anim_speeds, effect_vars)
         leading = text[:_CONTROL_SECTION.search(text).start()]
         marker.write_text(leading + '\n\n'.join(raw.rstrip('\n') for raw in sections.values()) + '\n',
                           encoding='utf-8', newline='\n')
@@ -1093,7 +1819,7 @@ def apply_part_material_scope(part, original, scope):
     """Keep an imported explicit filter. Ordinary exports only choose a Renderer scope."""
     if not part.get('material') or part.get('additive'):
         return
-    if scope == 'visible' and original.get('eiem_legacy_material_scope'):
+    if scope in ('legacy', '', None) or (scope == 'visible' and original.get('eiem_legacy_material_scope')):
         part['materialScope'] = 'legacy'
         return
     part['materialScope'] = scope
@@ -2082,7 +2808,7 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
         if header.get('Mod', 'type', fallback='') == 'effect':
             raise ValueError('不能用角色资源覆盖独立特效 Mod；请为角色选择新的输出目录。')
     if partial and (header is None or header.get('Mod', 'controls', fallback='ini') != 'ini' or
-                    header.get('Mod', 'script_version', fallback='') != str(LATEST_INI_SCRIPT_VERSION)):
+                    header.get('Mod', 'script_version', fallback='') not in (str(LATEST_INI_SCRIPT_VERSION), '3')):
         raise ValueError('更新需要已按当前 INI 格式导出的角色 Mod。请选择原目录，或先完整导出一次。')
     mod_id = header['Mod']['id'] if partial else token(destination.name)
     resource_history, published_ids = export_resource_ids(bpy.context.scene, destination, header if partial else None)
@@ -2276,6 +3002,33 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
             addon.plan_shape_controls(list(originals), include_hotkeys=include_switches)
             controls_by_object = {original.as_pointer(): shape_controls(addon, original, include_switches)
                                   for original in originals}
+    camera_animations = []
+    audio_tracks = []
+    if not geometry_update:
+        exported_groups = ({row['_groupIdentity'] for row in bone_animations if row.get('_groupIdentity')}
+                           | {row['_groupIdentity'] for rows in clips_by_object.values()
+                              for row in rows if row.get('_groupIdentity')})
+        if animation_ids is not None:
+            exported_groups |= set(animation_ids)
+        anchor_rig = game_rig if animation_mod else next(iter(skeleton_records_by_rig), None)
+        camera_objects = []
+        for scene_obj in sorted(bpy.context.scene.objects, key=lambda o: o.name_full):
+            if scene_obj.type != 'CAMERA' or not getattr(scene_obj, 'eiem_bone_animations', ()):
+                continue
+            selected_cam = scene_obj.select_get()
+            cam_ids = [clip.identity for clip in scene_obj.eiem_bone_animations
+                       if clip.enabled and (clip.identity in exported_groups or
+                                            (selected_cam and (animation_ids is None or clip.identity in animation_ids)))]
+            if cam_ids:
+                camera_objects.append(scene_obj)
+                camera_animations.extend(addon.shape_animation.export_camera_clips(
+                    scene_obj, addon, include_switches, anchor_rig=anchor_rig, animation_ids=set(cam_ids)))
+                exported_groups.update(cam_ids)
+        audio_sources = [*skeleton_records_by_rig.keys(), *camera_objects]
+        if audio_sources:
+            audio_tracks = addon.shape_animation.collect_audio_tracks(
+                audio_sources, include_switches, animation_ids=animation_ids,
+                exported_groups=exported_groups if exported_groups else None)
     with _export_temporary_directory(resource_cache, destination,
                                       prefix='eff-native-export-') as temporary:
         staging = Path(temporary)/'mod'
@@ -2604,13 +3357,15 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
             target_bundles=modules['author_format3'].resolve_target_bundles(
                 source_packages.values(), rules),
             skeletons=skeletons,bone_animations=bone_animations,animation_library=tool,
+            camera_animations=camera_animations,audio_tracks=audio_tracks,
             state_defaults=(preserved_controls['defaults'] if preserved_controls else None),
             persistent_states=(preserved_controls['persistent'] if preserved_controls else None),
             preserved_controls=(preserved_controls['controls'] if preserved_controls else None),
             preserved_bindings=(preserved_controls['bindings'] if preserved_controls else None),
             key_switch_enabled=(preserved_controls['key_switch_enabled'] if preserved_controls else True),
             control_program_source=material_parameter_program(output_program, exported_parameters, rule_bindings),
-            shortcut_actions=shortcut_actions, script_version=LATEST_INI_SCRIPT_VERSION,
+            shortcut_actions=shortcut_actions,
+            script_version=3 if (camera_animations or audio_tracks) else LATEST_INI_SCRIPT_VERSION,
             existing_paths=existing_paths, published_ids=writer_ids, part_mesh_ids=mesh_ids,
             reserved_ids=header.sections() if partial else (),
             existing_effects=export_update.effect_layout(destination, header, format_io) if partial and effects else None,
@@ -2675,6 +3430,13 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
         remember_published_meshes(destination, input_records, partial)
         remember_export_resource_ids(bpy.context.scene, destination, mod_id, resource_history, published_ids, written)
         bpy.context.scene['eiem_export_control_baseline'] = control_baseline
+        if not geometry_update:
+            try:
+                saved_history = json.loads(control_baseline)
+                if isinstance(saved_history, dict) and str(destination) in saved_history:
+                    _write_disk_control_baseline(destination, saved_history[str(destination)])
+            except (ValueError, TypeError):
+                pass
         _prune_texture_compression_cache()
         publish_done = time.perf_counter()
         return dict(meshes=len(writer_rows) + len(reused_meshes), materials=len(materials),
