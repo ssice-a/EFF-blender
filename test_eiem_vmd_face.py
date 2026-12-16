@@ -201,6 +201,47 @@ class VmdFaceLookupTests(unittest.TestCase):
               f'mapped_files={mapped_files} mapped_tracks={total_mapped_tracks} '
               f'unique_endfield_controls={len(unique_controls)}')
 
+    def test_mood_vowel_preservation_and_brow_cap(self):
+        # Full smile + singing 'a' -> preserves 100% lip-sync amplitude via mouth_a_happy_ctrl
+        w_full = eiem_vmd_face.normalize_face_weights({
+            'mouth_happy_m_ctrl': 1.0,
+            'mouth_a_normal_ctrl': 1.0,
+            'brow_offset_d_L_ctrl': 1.0,
+        })
+        self.assertAlmostEqual(w_full.get('mouth_a_happy_ctrl', 0.0), 1.0, places=5)
+        self.assertNotIn('mouth_happy_m_ctrl', w_full)
+        self.assertNotIn('mouth_a_normal_ctrl', w_full)
+        self.assertAlmostEqual(w_full.get('brow_offset_d_L_ctrl', 0.0), 0.65, places=5)
+
+        # Half-open singing while smiling -> smooth C0 transition, sum == 1.0
+        tracks = eiem_vmd_face.normalize_face_tracks({
+            'mouth_happy_m_ctrl': [1.0, 1.0, 1.0],
+            'mouth_a_normal_ctrl': [0.0, 0.5, 1.0],
+        })
+        self.assertAlmostEqual(tracks['mouth_happy_m_ctrl'][0], 1.0, places=5)
+        self.assertAlmostEqual(tracks['mouth_happy_m_ctrl'][1], 0.5, places=5)
+        self.assertAlmostEqual(tracks['mouth_a_happy_ctrl'][1], 0.5, places=5)
+        self.assertAlmostEqual(tracks['mouth_a_happy_ctrl'][2], 1.0, places=5)
+        self.assertAlmostEqual(tracks['mouth_happy_m_ctrl'][2], 0.0, places=5)
+
+    def test_eye_gaze_tracks_and_blink_attenuation(self):
+        import math
+        # MMD quat for +10 deg yaw around +Z in Blender (look character's left, +X):
+        # q_bl = (cos(5deg), 0, 0, +sin(5deg)) -> mmd_q = (0, -sin(5deg), 0, cos(5deg))
+        ang = math.radians(10.0)
+        q_left_mmd = (0.0, -math.sin(ang * 0.5), 0.0, math.cos(ang * 0.5))
+        tr = eiem_vmd.Track(array('I', [0, 10]), [((0.0, 0.0, 0.0), q_left_mmd, b'\x14' * 16)] * 2)
+        gaze = eiem_vmd_face.sample_eye_gaze_tracks({'両目': tr}, [0.0, 5.0])
+        self.assertIn('eye_offset_l_L_ctrl', gaze)
+        self.assertIn('eye_offset_l_R_ctrl', gaze)
+        self.assertNotIn('eye_offset_r_L_ctrl', gaze)
+        self.assertGreater(gaze['eye_offset_l_L_ctrl'][0], 0.6)
+        # Blink attenuates gaze to 0 on closed frame
+        gaze['eye_thinkcloseeyes_a_L_ctrl'] = [0.0, 1.0]
+        norm = eiem_vmd_face.normalize_face_tracks(gaze)
+        self.assertGreater(norm['eye_offset_l_L_ctrl'][0], 0.6)
+        self.assertAlmostEqual(norm['eye_offset_l_L_ctrl'][1], 0.0, places=5)
+
 
 if __name__ == '__main__':
     unittest.main()

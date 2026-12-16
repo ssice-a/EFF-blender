@@ -10,11 +10,20 @@ import hashlib
 import io
 import json
 import math
+import os
 import struct
 import zipfile
 import zlib
 from collections import OrderedDict
 from pathlib import Path
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None
+
+_EFFMESH_MAX_UNCOMPRESSED = 512 * 1024 * 1024
+_SKIN_DTYPE = _np.dtype([("w", "<4f4"), ("b", "<4u4")]) if _np is not None else None
 
 MAGIC_MESH = b"EFFMESH\0"
 MAGIC_SKEL = b"EFFSKEL\0"
@@ -112,25 +121,59 @@ class Writer:
         self.raw(encoded)
 
     def floats(self, values):
-        values = list(values or [])
+        if values is None:
+            self.i32(0)
+            return
+        if _np is not None:
+            arr = _np.asarray(values, dtype="<f4").ravel()
+            self.i32(len(arr))
+            if len(arr):
+                self.raw(arr.tobytes())
+            return
+        values = list(values)
         self.i32(len(values))
         if values:
             self.raw(struct.pack("<%df" % len(values), *values))
 
     def uints(self, values):
         """Write a raw uint32 block; its count belongs to the caller."""
+        if values is None:
+            return
+        if _np is not None:
+            arr = _np.asarray(values, dtype="<u4").ravel()
+            if len(arr):
+                self.raw(arr.tobytes())
+            return
+        values = list(values)
         if values:
             self.raw(struct.pack("<%dI" % len(values), *values))
 
     def skin(self, values):
+        if values is None:
+            return
+        if not hasattr(values, "__len__"):
+            values = list(values)
+        if len(values) == 0:
+            return
+        if _np is not None and _SKIN_DTYPE is not None:
+            arr = _np.empty(len(values), dtype=_SKIN_DTYPE)
+            arr["w"] = [w for w, _ in values]
+            arr["b"] = [b for _, b in values]
+            self.raw(arr.tobytes())
+            return
         pack = struct.Struct("<4f4I").pack
-        for weights, bones in values:
-            self.raw(pack(*weights, *bones))
+        self.raw(b"".join(pack(*weights, *bones) for weights, bones in values))
 
     def blend_vertices(self, values):
+        if values is None:
+            return
+        if not hasattr(values, "__len__"):
+            values = list(values)
+        if len(values) == 0:
+            return
         pack = struct.Struct("<I9f").pack
-        for index, position, normal, tangent in values:
-            self.raw(pack(index, *position, *normal, *tangent))
+        self.raw(b"".join(pack(index, *position, *normal, *tangent)
+                          for index, position, normal, tangent in values))
 
 
 def parse_ini(root):
@@ -196,7 +239,34 @@ def read_mesh(path):
     return decode_mesh(path.read_bytes())
 
 
+def _unwrap_mesh_snapshot(data):
+    """Transparently decompress EFFMESH v7 (zlib-wrapped v6) snapshots while
+    keeping legacy uncompressed EFFMESH v6 snapshots intact."""
+    if len(data) < 12 or data[:8] != MAGIC_MESH:
+        raise ValueError("not an EFF mesh")
+    version, = struct.unpack_from("<i", data, 8)
+    if version == 7:
+        if len(data) < 16:
+            raise ValueError("truncated EFF mesh")
+        raw_len, = struct.unpack_from("<I", data, 12)
+        if raw_len < 12 or raw_len > _EFFMESH_MAX_UNCOMPRESSED:
+            raise ValueError("invalid compressed EFF mesh extent")
+        decomp = zlib.decompressobj()
+        try:
+            raw = decomp.decompress(data[16:], raw_len + 1)
+            raw += decomp.flush()
+        except zlib.error as error:
+            raise ValueError("corrupted compressed EFF mesh: " + str(error)) from error
+        if decomp.unused_data:
+            raise ValueError("unexpected trailing EFF mesh data")
+        if len(raw) != raw_len or raw[:8] != MAGIC_MESH or struct.unpack_from("<i", raw, 8)[0] != 6:
+            raise ValueError("compressed EFF mesh payload mismatch")
+        return raw
+    return data
+
+
 def decode_mesh(data):
+    data = _unwrap_mesh_snapshot(data)
     reader = Reader(data)
     if reader.take(8) != MAGIC_MESH:
         raise ValueError("not an EFF mesh")
@@ -501,6 +571,7 @@ def read_format3_mesh_resource(path, *, metadata_only=False, snapshot_only=False
 
 def mesh_snapshot_geometry(data):
     """Ignore only the editable display name when comparing exported snapshots."""
+    data = _unwrap_mesh_snapshot(data)
     reader = Reader(data)
     if reader.take(8) != MAGIC_MESH or reader.i32() != 6:
         raise ValueError("Mesh snapshot signature/version differs")
@@ -933,9 +1004,28 @@ def read_format3_effect_author_resource(path, expected_id=None, expected_file=No
     return result
 
 
+def _win_io_path(path):
+    """Add the Windows extended-length prefix when an absolute path nears MAX_PATH."""
+    path = Path(path)
+    if os.name != "nt":
+        return path
+    raw = str(path.resolve() if not path.is_absolute() else path)
+    if len(raw) < 240 or raw.startswith("\\\\?\\"):
+        return path
+    if raw.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + raw[2:])
+    return Path("\\\\?\\" + raw)
+
+
+def effect_source_cache_dir(cache_root, digest):
+    """Shorten the per-archive cache folder name to keep Windows paths under MAX_PATH."""
+    token = str(digest or "").lower()[:20]
+    return Path(cache_root).resolve() / token
+
+
 def materialize_effect_source(archive, cache_root):
     import stat
-    source = Path(cache_root).resolve() / hashlib.sha256(archive).hexdigest()
+    source = effect_source_cache_dir(cache_root, hashlib.sha256(archive).hexdigest())
     with zipfile.ZipFile(io.BytesIO(archive)) as package:
         entries, names, total = [], set(), 0
         for info in package.infolist():
@@ -958,9 +1048,11 @@ def materialize_effect_source(archive, cache_root):
     def cache_valid():
         try:
             with zipfile.ZipFile(io.BytesIO(archive)) as package:
-                return all((source.joinpath(*info.filename.split('/')).is_file() and
-                            source.joinpath(*info.filename.split('/')).read_bytes() == package.read(info))
-                           for info in entries)
+                for info in entries:
+                    target = _win_io_path(source.joinpath(*info.filename.split('/')))
+                    if not target.is_file() or target.read_bytes() != package.read(info):
+                        return False
+                return True
         except (OSError, ValueError, zipfile.BadZipFile):
             return False
     if not cache_valid():
@@ -977,22 +1069,24 @@ def materialize_effect_source(archive, cache_root):
 def _extract_effect_source(package_bytes, source, entries):
     import shutil
     import tempfile
-    source.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=source.name + ".tmp-", dir=source.parent))
+    _win_io_path(source.parent).mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=".t-", dir=str(_win_io_path(source.parent))))
     try:
         with zipfile.ZipFile(io.BytesIO(package_bytes)) as package:
             for info in entries:
-                target = temporary.joinpath(*info.filename.split("/"))
+                target = _win_io_path(temporary.joinpath(*info.filename.split("/")))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(package.read(info))
-        if not (temporary / "effect.json").is_file() or not (temporary / "source/manifest.json").is_file():
+        if not _win_io_path(temporary / "effect.json").is_file() or not _win_io_path(temporary / "source/manifest.json").is_file():
             raise ValueError("format-3 Effect source archive is incomplete")
-        if source.exists():
-            shutil.rmtree(source)
-        temporary.replace(source)
+        target_source = _win_io_path(source)
+        if target_source.exists():
+            shutil.rmtree(target_source)
+        _win_io_path(temporary).replace(target_source)
     finally:
-        if temporary.exists():
-            shutil.rmtree(temporary, ignore_errors=True)
+        temp_io = _win_io_path(temporary)
+        if temp_io.exists():
+            shutil.rmtree(temp_io, ignore_errors=True)
 
 
 def materialize_format3_effect_author_resource(path, expected_id, expected_file, cache_root):
@@ -1016,15 +1110,40 @@ def materialize_effect_author_snapshot(result, cache_root):
     return workspace, result["attachment"], source
 
 
-def encode_mesh(payload):
+def encode_mesh(payload, *, compress=True):
     """Encode one complete editable Mesh snapshot, independent of Blender."""
+    version = int(payload.get("version", 6))
+    vertex_count = int(payload["vertex_count"])
+    if vertex_count < 0:
+        raise ValueError("invalid vertex count")
+    vertices = payload.get("vertices", ())
+    if vertex_count and len(vertices) < vertex_count * 3:
+        raise ValueError("mesh vertex data is incomplete")
+    bindposes = payload["bindposes"]
+    bone_paths = payload.get("bone_paths", ())
+    bone_index_paths = payload.get("bone_index_paths", ())
+    bone_sources = payload.get("bone_sources", ())
+    skin = payload["skin"]
+    candidates = payload.get("bone_source_candidates", ())
+    if bone_paths and len(bone_paths) != len(bindposes):
+        raise ValueError("mesh bone path palette does not match its bind poses")
+    if bone_index_paths and len(bone_index_paths) != len(bindposes):
+        raise ValueError("mesh bone hierarchy-index palette does not match its bind poses")
+    if bone_sources and len(bone_sources) != len(bindposes):
+        raise ValueError("mesh bone source palette does not match its bind poses")
+    if skin and len(candidates) != len(bindposes):
+        raise ValueError("mesh bone source candidates do not match its bind poses")
+    frames = payload.get("blend_frames", ())
+    blend_weights = payload.get("blend_weights", ())
+    if len(blend_weights) != len(frames):
+        raise ValueError("mesh BlendShape weights do not match its frames")
     writer = Writer()
     writer.raw(MAGIC_MESH)
-    writer.i32(int(payload.get("version", 6)))
+    writer.i32(version)
     writer.string(payload["coordinate"])
     writer.string(payload.get("source", ""))
     writer.string(payload.get("name", ""))
-    writer.i32(payload["vertex_count"])
+    writer.i32(vertex_count)
     for name in ("vertices", "normals", "tangents", "colors"):
         writer.floats(payload.get(name, ()))
     for values in payload["uvs"]:
@@ -1033,17 +1152,15 @@ def encode_mesh(payload):
     writer.i32(len(indices))
     writer.uints(indices)
     writer.i32(len(payload["submeshes"]))
-    for topology, start, count, base, first, vertex_count in payload["submeshes"]:
+    for topology, start, count, base, first, sub_vcount in payload["submeshes"]:
         writer.i32(topology)
         writer.u32(start)
         writer.u32(count)
         writer.u32(base)
         writer.u32(first)
-        writer.u32(vertex_count)
-    skin = payload["skin"]
+        writer.u32(sub_vcount)
     writer.i32(len(skin))
     writer.skin(skin)
-    bindposes = payload["bindposes"]
     writer.i32(len(bindposes))
     for matrix in bindposes:
         values = list(matrix)[:16]
@@ -1058,13 +1175,11 @@ def encode_mesh(payload):
         writer.i32(len(values))
         for value in values:
             writer.string(value)
-    bone_sources = payload.get("bone_sources", ())
     writer.i32(len(bone_sources))
     for source in bone_sources:
         writer.string(source[0])
         writer.string(source[1])
         writer.u32(source[2])
-    candidates = payload.get("bone_source_candidates", ())
     writer.i32(len(candidates))
     for slot in candidates:
         writer.i32(len(slot))
@@ -1075,7 +1190,6 @@ def encode_mesh(payload):
     blend_vertices = payload.get("blend_vertices", ())
     writer.i32(len(blend_vertices))
     writer.blend_vertices(blend_vertices)
-    frames = payload.get("blend_frames", ())
     writer.i32(len(frames))
     for name, first, count, has_normals, has_tangents, has_additional in frames:
         writer.string(name)
@@ -1089,15 +1203,18 @@ def encode_mesh(payload):
         writer.u32(name_hash)
         writer.u32(first)
         writer.u32(count)
-    writer.floats(payload.get("blend_weights", ()))
+    writer.floats(blend_weights)
     additional = payload.get("additional", ())
     writer.i32(len(additional))
     for value in additional:
         for component in value:
             writer.f32(component)
-    encoded = bytes(writer.data)
-    decode_mesh(encoded)
-    return encoded
+    raw = bytes(writer.data)
+    if compress and version == 6 and len(raw) >= 512:
+        compressed = zlib.compress(raw, 6)
+        if len(compressed) + 16 < len(raw):
+            return MAGIC_MESH + struct.pack("<II", 7, len(raw)) + compressed
+    return raw
 
 
 def read_skeleton(path):

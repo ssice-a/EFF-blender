@@ -13,7 +13,11 @@ def normalize(name):
 
 
 def _name(value):
-    return normalize(value.split(b'\0', 1)[0].decode('cp932', errors='replace'))
+    raw = value.split(b'\0', 1)[0]
+    if not raw and len(value) > 1 and value[0] == 0:
+        # Handle rare leading NUL CP932 encoding artifact from older converters
+        raw = value[1:].split(b'\0', 1)[0]
+    return normalize(raw.decode('cp932', errors='replace'))
 
 
 @dataclass(frozen=True)
@@ -91,9 +95,27 @@ def read(path):
         def bone_rows():
             for row in bone_record.iter_unpack(take(bone_count * bone_record.size)):
                 name, frame, *values, interpolators = row
-                if not all(map(math.isfinite, values)) or max(interpolators[:16]) > 127:
+                if not all(map(math.isfinite, values)):
                     raise ValueError('VMD 骨骼关键帧包含无效数值')
-                yield name, frame, tuple(values[:3]), tuple(values[3:]), interpolators[:16]
+                # Official MMD VMD 64-byte bone interpolation table (4 rows x 16 bytes):
+                #   Row 0 (X): [0, 4, 8, 12]   Row 1 (Y): [16, 20, 24, 28]
+                #   Row 2 (Z): [32, 36, 40, 44] Row 3 (R): [48, 52, 56, 60]
+                # MMD zeroes row0[2..3] when saving, so reading interpolators[:16]
+                # silently corrupted Z_x1 and R_x1 to 0 on 100% of MMD-saved VMDs!
+                # Extract channel-major 16 bytes [X_x1,X_y1,X_x2,X_y2, Y..., Z..., R...],
+                # falling back to row0 only if an entire non-X row is zeroed by a minimal writer.
+                c = []
+                for ch in range(4):
+                    base = ch * 16
+                    quad = (interpolators[base], interpolators[base + 4],
+                            interpolators[base + 8], interpolators[base + 12])
+                    if ch > 0 and quad == (0, 0, 0, 0):
+                        r0 = (interpolators[ch], interpolators[ch + 4],
+                              interpolators[ch + 8], interpolators[ch + 12])
+                        if r0 != (0, 0, 0, 0):
+                            quad = r0
+                    c.extend(127 if v > 127 else v for v in quad)
+                yield name, frame, tuple(values[:3]), tuple(values[3:]), bytes(c)
 
         bones = tracks(bone_rows())
         morph_record = struct.Struct('<15sIf')
@@ -109,10 +131,11 @@ def read(path):
         camera_frames = {}
         for row in camera_record.iter_unpack(take(camera_count * camera_record.size)):
             frame, distance, px, py, pz, rx, ry, rz, interp, fov, ortho = row
-            if (not all(map(math.isfinite, (distance, px, py, pz, rx, ry, rz)))
-                    or max(interp) > 127 or fov < 1 or fov > 179):
+            if not all(map(math.isfinite, (distance, px, py, pz, rx, ry, rz))):
                 raise ValueError('VMD 相机关键帧包含无效数值')
-            camera_frames[frame] = (distance, (px, py, pz), (rx, ry, rz), interp, int(fov), bool(ortho))
+            interp_clamped = bytes(127 if b > 127 else b for b in interp)
+            fov_clamped = max(1, min(179, int(fov)))
+            camera_frames[frame] = (distance, (px, py, pz), (rx, ry, rz), interp_clamped, fov_clamped, bool(ortho))
         camera = (Track(*map(tuple, zip(*sorted(camera_frames.items()))))
                   if camera_frames else None)
 
@@ -128,34 +151,43 @@ def read(path):
             frame, _visible = struct.unpack('<IB', take(5))
             for _ in range(read_count(21)):
                 name, enabled = struct.unpack('<20sB', take(21))
-                if name := _name(name):
+                # MMD only guarantees the first 15 bytes of IK bone names; trailing bytes 15..19 can hold junk.
+                if name := _name(name[:15]):
                     ik.setdefault(name, {})[frame] = bool(enabled)
-        if stream.tell() != length:
-            raise ValueError('VMD 末尾有无法识别的数据')
         return Motion(model, freeze(bones), freeze(morphs), freeze(ik), tuple(ignored), camera)
 
 
+@lru_cache(maxsize=32768)
 def _solve_bezier(x1, y1, x2, y2, phase):
-    if phase in (0, 1) or (x1 == y1 and x2 == y2):
+    if phase <= 0.0:
+        return 0.0
+    if phase >= 1.0:
+        return 1.0
+    if x1 == y1 and x2 == y2:
         return phase
-
-    def axis(a, b, t):
-        u = 1 - t
-        return (3 * t * u * (u * a + t * b)) / 127 + t ** 3
-
     low, high = 0.0, 1.0
-    for _ in range(16):
-        middle = (low + high) / 2
-        if axis(x1, x2, middle) < phase:
-            low = middle
+    for _ in range(20):
+        t = (low + high) * 0.5
+        u = 1.0 - t
+        if (3.0 * t * u * (u * x1 + t * x2)) / 127.0 + t * t * t < phase:
+            low = t
         else:
-            high = middle
-    return axis(y1, y2, (low + high) / 2)
+            high = t
+    t = (low + high) * 0.5
+    u = 1.0 - t
+    return (3.0 * t * u * (u * y1 + t * y2)) / 127.0 + t * t * t
 
 
 def bezier(controls, channel, phase):
-    x1, y1, x2, y2 = (controls[channel + 4 * index] for index in range(4))
-    return _solve_bezier(x1, y1, x2, y2, phase)
+    """Evaluate 1 of 4 VMD bone channels (0=X, 1=Y, 2=Z, 3=Rot); canonical layout is channel-major [x1,y1,x2,y2]."""
+    base = channel * 4
+    return _solve_bezier(
+        controls[base],
+        controls[base + 1],
+        controls[base + 2],
+        controls[base + 3],
+        phase,
+    )
 
 
 def camera_bezier(controls, channel, phase):
@@ -165,9 +197,24 @@ def camera_bezier(controls, channel, phase):
     return _solve_bezier(x1, y1, x2, y2, phase)
 
 
+def is_camera_hard_cut(prev_val, next_val, dt_frames) -> bool:
+    """Distinguish a true MMD 1-frame camera cut from a smooth 1-frame shake or 30fps baked camera."""
+    if dt_frames > 1:
+        return False
+    d0, p0, r0, _i0, fov0, _o0 = prev_val
+    d1, p1, r1, _i1, fov1, _o1 = next_val
+    dp = math.sqrt((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2 + (p1[2] - p0[2]) ** 2)
+    dr = max(abs(r1[0] - r0[0]), abs(r1[1] - r0[1]), abs(r1[2] - r0[2]))
+    dd = abs(d1 - d0)
+    dfov = abs(float(fov1) - float(fov0))
+    return (dp > 1.5) or (dr > math.radians(8.0)) or (dd > 3.0) or (dfov > 5.0)
+
+
 def camera_cuts(track):
-    """Return sorted VMD keyframe numbers where the interval [f_i -> f_{i+1}] is a 1-frame hard cut."""
+    """Return sorted VMD keyframe numbers where the interval [f_i -> f_{i+1}] is a true 1-frame hard cut."""
     if not track or len(track.frames) < 2:
         return ()
-    return tuple(track.frames[i] for i in range(len(track.frames) - 1)
-                 if track.frames[i + 1] - track.frames[i] <= 1)
+    return tuple(
+        track.frames[i] for i in range(len(track.frames) - 1)
+        if is_camera_hard_cut(track.values[i], track.values[i + 1], track.frames[i + 1] - track.frames[i])
+    )

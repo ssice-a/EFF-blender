@@ -8,8 +8,9 @@ from tempfile import TemporaryDirectory
 import bpy
 from mathutils import Quaternion, Vector
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from Blender import eiem_blender_addon as addon, eiem_vmd_import, eiem_vmd_retarget
+from Blender import eiem_blender_addon as addon, eiem_pmx_skeleton, eiem_vmd, eiem_vmd_import, eiem_vmd_retarget
 
 
 def make_rig():
@@ -70,11 +71,101 @@ def write_motion(path):
     path.write_bytes(data)
 
 
+# Fractional twist drivers must cross 180 degrees without a 360-degree branch
+# change being multiplied into a visible snap on the auxiliary bones.
+axis = Vector((0, 1, 0))
+for direction in (-1, 1):
+    previous = None
+    for angle in (170, 175, 179, 181, 185, 190):
+        q = Quaternion(axis, math.radians(angle * direction))
+        if angle % 2:
+            q.negate()
+        current = eiem_vmd_retarget._axial_twist_angle(q, axis, previous)
+        assert abs(current - math.radians(angle * direction)) < 1e-5
+        if previous is not None:
+            assert abs(current - previous) < math.radians(6)
+        previous = current
+    singular = Quaternion((1, 0, 0), math.pi)
+    assert eiem_vmd_retarget._axial_twist_angle(singular, axis, previous) == previous
+
+# A valid shallow bend must keep its plane when it crosses 1.5 cm. The contact
+# solver used to switch to an unrelated fallback there, snapping the elbow.
+for scale in (.001, .01, .1, 1., 10.):
+    previous = None
+    for bend in (.01499, .015, .01501):
+        p0 = Vector((0, 0, 0))
+        p1 = Vector((.3, bend, 0)) * scale
+        p2 = Vector((.6, 0, 0)) * scale
+        target = Vector((.5, 0, 0)) * scale
+        result = eiem_vmd_retarget._solve_two_bone_ik_pole(
+            p0, p1, p2, target, Quaternion(), Quaternion(), 1., Vector((0, 0, 1)))
+        assert result is not None
+        upper, lower = result
+        elbow = upper @ p1
+        wrist = elbow + lower @ (p2 - p1)
+        assert (wrist - target).length < 1e-5 * scale
+        assert elbow.y > 0 and abs(elbow.z) < 1e-5 * scale, 'Valid bend plane was discarded'
+        if previous is not None:
+            assert all(a.rotation_difference(b).angle < math.radians(.1)
+                       for a, b in zip(previous, result)), 'Contact IK switches elbow plane'
+        previous = result
+
+for bend in (0., 1e-9):
+    result = eiem_vmd_retarget._solve_two_bone_ik_pole(
+        Vector(), Vector((.3, bend, 0)), Vector((.6, 0, 0)), Vector((.5, 0, 0)),
+        Quaternion(), Quaternion(), 1., Vector((0, 0, 1)))
+    assert result is not None and all(math.isfinite(v) for q in result for v in q)
+    assert all(abs(q.magnitude - 1.) < 1e-6 for q in result)
+
 addon.register()
 context = bpy.context
 context.scene.render.fps = 30
 rig = make_rig()
 model = addon.shape_animation
+
+# A controller can be driven entirely by its parent, with a custom PMX name.
+layout = [('全ての親', -1, (0, 0, 0)), ('左腕', 0, (0, 0, 1)),
+          ('左ひじ', 1, (1, 0, 1)), ('左手首', 2, (2, 0, 1)),
+          ('IKParent', 0, (0, 0, 0)), ('WristGoal_Custom', 4, (2, 0, 1))]
+pmx = eiem_pmx_skeleton
+pmx_bones = [pmx.PmxBone(i, name, name, Vector(position), parent, 0, False, False, None, 0.)
+             for i, (name, parent, position) in enumerate(layout)]
+goal = pmx_bones[5]
+goal.flags = 0x20
+goal.deform_layer = 1
+goal.ik_target = 3
+goal.ik_loops = 200
+goal.ik_limit_angle = .5
+goal.ik_links = (2, 1)
+goal.ik_link_specs = (pmx.PmxIkLink(2, False), pmx.PmxIkLink(1, False))
+source = pmx.PmxSkeleton('synthetic', 'synthetic', 'synthetic', pmx_bones,
+                         {b.name: b.index for b in pmx_bones})
+pmx._compute_geometry(source)
+linear = bytes((20,) * 8 + (100,) * 8 + (0,) * 48)
+parent_track = eiem_vmd.Track((0, 40), (((-.5, 0, .5), (0, 0, 0, 1), linear),) * 2)
+motion = eiem_vmd.Motion('fixture', {'IKParent': parent_track}, {},
+                         {'WristGoal_Custom': eiem_vmd.Track((0, 15, 20), (False, True, False))}, ())
+plan = eiem_vmd_retarget.body_plan(motion, eiem_vmd_retarget.source_bones(rig), True, source_pmx=source)
+assert 'IKParent' in plan.used and plan.arm_iks == {'L': 'WristGoal_Custom'}
+ctx = pmx.prepare_pmx_motion_context(source, motion)
+for frame, enabled in ((14, False), (15, True), (19, True), (20, False)):
+    pose = pmx.eval_pmx_pose(source, motion, frame, eiem_vmd.bezier, motion_ctx=ctx)
+    error = (pose['左手首'][0] - pose['WristGoal_Custom'][0]).length
+    assert (error < .001) if enabled else (error > .5)
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    name = 'A uniquely named source model'
+    header = b'PMX ' + struct.pack('<fB', 2., 8) + bytes((1, 0, 1, 1, 1, 1, 1, 1))
+    texts = b''.join(struct.pack('<i', len(text.encode())) + text.encode() for text in (name, ''))
+    first = root / 'first.pmx'
+    first.write_bytes(header + texts)
+    library = pmx.SourceSkeletonLibrary((directory,))
+    library.load_path = lambda path: path
+    assert library.match(name[:20]) == str(first)
+    assert library.match('Unknown', has_arm_ik=True) is None
+    (root / 'second.pmx').write_bytes(header + texts)
+    assert pmx.SourceSkeletonLibrary((directory,)).match(name) is None
 mesh = bpy.data.meshes.new('VMD Shape Fixture')
 mesh.from_pydata([(0, 0, 0)], [], [])
 mesh['eiem_section'] = 'MeshFixture'

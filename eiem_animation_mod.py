@@ -198,6 +198,7 @@ def _bone_samples(addon, game_rig, records_by_rig, clips, scope, skeleton_ids,
         raise ValueError('动画采样点超出编码预算，请降低采样率或缩短帧范围')
 
     result = []
+    suspended = []
     try:
         samples = []
         for rig, clip, transforms, faces, face_plan in plans:
@@ -211,7 +212,9 @@ def _bone_samples(addon, game_rig, records_by_rig, clips, scope, skeleton_ids,
                 animation.action_slot = next(slot for slot in clip.action.slots if slot.handle == clip.slot_handle)
             samples.append((rig, transforms, facial))
         if any(transforms for _, transforms, _ in samples):
+            suspended = model.suspend_unrelated_meshes(scene, [game_rig, *(rig for rig, _, _ in samples)])
             depsgraph = bpy.context.evaluated_depsgraph_get()
+            depsgraph.update()
             for index, frame in enumerate(frames):
                 whole = math.floor(frame)
                 scene.frame_set(whole, subframe=frame-whole)
@@ -254,6 +257,7 @@ def _bone_samples(addon, game_rig, records_by_rig, clips, scope, skeleton_ids,
                 speed=scope.speed, speedVariable=scope.speed_variable or None, loop=scope.loop,
                 autoplay=scope.autoplay, sample_rate=scope.sample_rate, clock='clip', face_tracks=face_tracks))
     finally:
+        model.restore_suspended_meshes(suspended)
         for rig, action, slot, had_animation in reversed(saved):
             if not had_animation:
                 rig.animation_data_clear()

@@ -1,7 +1,7 @@
 bl_info = {
     "name": "EFF Resource Package",
     "author": "EFF",
-    "version": (0, 50, 43),
+    "version": (0, 50, 44),
     "blender": (5, 2, 0),
     "location": "File > Import/Export > EFF package",
     "category": "Import-Export",
@@ -2296,6 +2296,7 @@ def mesh_export_tangents(mesh, source_normals, normal_corners, preserve_normals)
 
 
 def export_blend_shapes(obj, to_source, source_vertices):
+    import numpy as np
     mesh = obj.data
     shape_keys = mesh.shape_keys
     if not shape_keys:
@@ -2313,29 +2314,114 @@ def export_blend_shapes(obj, to_source, source_vertices):
     channels = []
     weights = []
 
+    delta_eps_sq = 1e-10
+    n_mesh_verts = len(mesh.vertices)
+    src_ids = np.asarray(source_vertices, dtype=np.int64)
+    flip_x = (to_source is globals().get("blender_to_unity")) or (
+        to_source((1.0, 2.0, 3.0)) == (-1.0, 2.0, 3.0)
+        and to_source((-1.0, -2.0, -3.0)) == (1.0, -2.0, -3.0)
+    )
+    identity_coord = (not flip_x) and (
+        to_source((1.0, 2.0, 3.0)) == (1.0, 2.0, 3.0)
+        and to_source((-1.0, -2.0, -3.0)) == (-1.0, -2.0, -3.0)
+    )
+    basis_data = getattr(basis, "data", None) if len(src_ids) else None
+    use_foreach = basis_data is not None and hasattr(basis_data, "foreach_get")
+    if len(src_ids):
+        if use_foreach and n_mesh_verts:
+            basis_raw = np.empty(n_mesh_verts * 3, dtype=np.float32)
+            basis_data.foreach_get("co", basis_raw)
+            basis_co = basis_raw.reshape(n_mesh_verts, 3)
+        else:
+            basis_co = np.asarray([tuple(p.co) for p in basis_data], dtype=np.float32).reshape(-1, 3) if n_mesh_verts else np.empty((0, 3), dtype=np.float32)
+        basis_src = basis_co[src_ids]
+    else:
+        basis_src = np.empty((0, 3), dtype=np.float32)
+    zero3 = (0.0, 0.0, 0.0)
+
+    def read_point_attr(attr_name):
+        if not attr_name or not hasattr(mesh, "attributes"):
+            return None
+        attribute = mesh.attributes.get(attr_name)
+        if attribute is None or attribute.domain != "POINT" or len(attribute.data) != n_mesh_verts:
+            return None
+        n = len(attribute.data)
+        if not n:
+            return np.empty((0, 3), dtype=np.float32)
+        if hasattr(attribute.data, "foreach_get"):
+            buf = np.empty(n * 3, dtype=np.float32)
+            attribute.data.foreach_get("vector", buf)
+            return buf.reshape(n, 3)
+        return np.asarray([tuple(item.vector) for item in attribute.data], dtype=np.float32).reshape(n, 3)
+
     def append_frame(key, frame_metadata, channel_name):
         first = len(vertices)
         normal_attribute = str(frame_metadata.get("normal_attribute", ""))
         tangent_attribute = str(frame_metadata.get("tangent_attribute", ""))
-        normal_values = get_point_attribute(mesh, normal_attribute, "vector") if normal_attribute else None
-        tangent_values = get_point_attribute(mesh, tangent_attribute, "vector") if tangent_attribute else None
-        for index, source in enumerate(source_vertices):
-            basis_point, shape_point = basis.data[source], key.data[source]
-            delta_position = shape_point.co - basis_point.co
-            delta_normal = Vector(normal_values[source]) if normal_values else Vector((0.0, 0.0, 0.0))
-            delta_tangent = Vector(tangent_values[source]) if tangent_values else Vector((0.0, 0.0, 0.0))
-            if (delta_position.length_squared == 0.0 and
-                    delta_normal.length_squared == 0.0 and
-                    delta_tangent.length_squared == 0.0):
-                continue
-            vertices.append((index, to_source(delta_position), to_source(delta_normal),
-                             to_source(delta_tangent)))
+        normal_arr = read_point_attr(normal_attribute) if normal_attribute else None
+        tangent_arr = read_point_attr(tangent_attribute) if tangent_attribute else None
+        if len(src_ids):
+            if use_foreach and hasattr(key.data, "foreach_get") and n_mesh_verts:
+                key_raw = np.empty(n_mesh_verts * 3, dtype=np.float32)
+                key.data.foreach_get("co", key_raw)
+                key_co = key_raw.reshape(n_mesh_verts, 3)
+            else:
+                key_co = np.asarray([tuple(p.co) for p in key.data], dtype=np.float32).reshape(-1, 3)
+            dpos = (key_co[src_ids] - basis_src).astype(np.float64, copy=False)
+            pos_sq = np.einsum("ij,ij->i", dpos, dpos)
+            mask = pos_sq > delta_eps_sq
+            dnrm_src = None
+            dtan_src = None
+            if normal_arr is not None:
+                dnrm_src = normal_arr[src_ids].astype(np.float64, copy=False)
+                mask |= np.einsum("ij,ij->i", dnrm_src, dnrm_src) > delta_eps_sq
+            if tangent_arr is not None:
+                dtan_src = tangent_arr[src_ids].astype(np.float64, copy=False)
+                mask |= np.einsum("ij,ij->i", dtan_src, dtan_src) > delta_eps_sq
+            active = np.flatnonzero(mask)
+            if len(active):
+                ap = dpos[active].copy()
+                if flip_x:
+                    ap[:, 0] *= -1.0
+                if dnrm_src is not None:
+                    an = dnrm_src[active].copy()
+                    if flip_x:
+                        an[:, 0] *= -1.0
+                else:
+                    an = None
+                if dtan_src is not None:
+                    at = dtan_src[active].copy()
+                    if flip_x:
+                        at[:, 0] *= -1.0
+                else:
+                    at = None
+                if flip_x or identity_coord:
+                    active_list = active.tolist()
+                    ap_list = [tuple(row) for row in ap.tolist()]
+                    if an is None and at is None:
+                        vertices.extend((idx, p, zero3, zero3) for idx, p in zip(active_list, ap_list))
+                    else:
+                        an_list = [tuple(row) for row in an.tolist()] if an is not None else None
+                        at_list = [tuple(row) for row in at.tolist()] if at is not None else None
+                        for pos_i, idx in enumerate(active_list):
+                            vertices.append((
+                                idx,
+                                ap_list[pos_i],
+                                an_list[pos_i] if an_list is not None else zero3,
+                                at_list[pos_i] if at_list is not None else zero3,
+                            ))
+                else:
+                    for pos_i, idx in enumerate(active.tolist()):
+                        p_val = to_source(Vector(ap[pos_i]))
+                        n_val = to_source(Vector(an[pos_i])) if an is not None else to_source(Vector(zero3))
+                        t_val = to_source(Vector(at[pos_i])) if at is not None else to_source(Vector(zero3))
+                        vertices.append((idx, p_val, n_val, t_val))
         frames.append((
             # Modern Unity frames have no name field. The preserved legacy
             # source_name may be empty or label a frame rather than its channel.
             # EFF's frame identity is the owning channel, including multi-frame keys.
             channel_name, first, len(vertices) - first,
-            normal_values is not None, tangent_values is not None,
+            normal_arr is not None, tangent_arr is not None,
             bool(frame_metadata.get("has_additional_normals", False)),
         ))
         weights.append(float(frame_metadata.get("weight", 100.0)))

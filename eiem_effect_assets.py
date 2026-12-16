@@ -784,10 +784,13 @@ def export_document(root, edit, snapshot=None):
             selected = custom if field == 'm_Mesh' else imported_meshes.get(template)
             if not selected:
                 continue
-            if not template:
+            if not template or template not in edit.objects or edit.objects[template].get('classId') != 43:
                 template = next((i for i, o in edit.objects.items() if o['classId'] == 43
                                  and any((r.get('cab') or '').lower() == o['native']['cab'].lower()
                                          for r in edit.objects[renderer]['references'])), None)
+                if not template:
+                    template = next((i for i, o in edit.objects.items() if o['classId'] == 43
+                                     and o.get('state') != 'game-reference' and not o.get('gameSource')), None)
             document.require(template, '该来源没有可供粒子网格使用的 Mesh 结构模板')
             target = mesh_target(template, selected)
             if target:current[field] = native.pointer(renderer, target)

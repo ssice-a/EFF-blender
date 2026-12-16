@@ -4,12 +4,12 @@ from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 if __package__:
     from . import eiem_animation, eiem_vmd_face
     from .eiem_vmd_import import (EFF_OT_batch_retarget_vmd, EFF_OT_extract_overlay_action,
-                                  EFF_OT_import_vmd, EFF_OT_import_vmd_camera)
+                                  EFF_OT_import_vmd, EFF_OT_import_vmd_camera, EFF_OT_import_vmd_dance)
 else:
     import eiem_animation
     import eiem_vmd_face
     from eiem_vmd_import import (EFF_OT_batch_retarget_vmd, EFF_OT_extract_overlay_action,
-                                 EFF_OT_import_vmd, EFF_OT_import_vmd_camera)
+                                 EFF_OT_import_vmd, EFF_OT_import_vmd_camera, EFF_OT_import_vmd_dance)
 
 _animation=None
 
@@ -307,6 +307,11 @@ def draw_clip(layout,context,model,current):
             cam_box.label(text=f'{owner.name} · 镜头轨道（script_version=3）', icon='CAMERA_DATA')
             cam_box.prop(member, 'camera_space')
             cam_box.prop(member, 'camera_height_ref')
+            cam_box.prop(member, 'camera_height_scale_mode')
+            if member.camera_vmd_path.strip() or member.camera_use_vmd_curve:
+                cam_box.prop(member, 'camera_use_vmd_curve')
+                if member.camera_use_vmd_curve:
+                    cam_box.prop(member, 'camera_vmd_path')
     if bones:
         audio_owner, audio_member = bones[0]
         audio_box = layout.box()
@@ -422,6 +427,7 @@ def draw_animation_panel(layout, context, model):
         body.template_list('EFF_UL_animation_sources', '', bpy.data, 'actions',
                            context.scene, 'eiem_animation_source_index', rows=5)
         body.operator('eiem.animation', text='合播所选对象的 Action', icon='ADD').operation = 'ATTACH_SELECTED'
+        body.operator(EFF_OT_import_vmd_dance.bl_idname, icon='POSE_HLT')
         vmd_row = body.row(align=True)
         vmd_row.operator(EFF_OT_import_vmd.bl_idname, icon='IMPORT')
         vmd_row.operator(EFF_OT_import_vmd_camera.bl_idname, icon='CAMERA_DATA')
@@ -513,10 +519,12 @@ def register(animation):
     _animation=animation
     EFF_OT_import_vmd.model=animation
     EFF_OT_import_vmd_camera.model=animation
+    EFF_OT_import_vmd_dance.model=animation
     EFF_OT_batch_retarget_vmd.model=animation
     EFF_OT_extract_overlay_action.model=animation
     bpy.utils.register_class(EFF_OT_import_vmd)
     bpy.utils.register_class(EFF_OT_import_vmd_camera)
+    bpy.utils.register_class(EFF_OT_import_vmd_dance)
     bpy.utils.register_class(EFF_OT_batch_retarget_vmd)
     bpy.utils.register_class(EFF_OT_extract_overlay_action)
     bpy.utils.register_class(EFF_OT_face_control)
@@ -534,5 +542,6 @@ def unregister():
     bpy.utils.unregister_class(EFF_OT_face_control)
     bpy.utils.unregister_class(EFF_OT_extract_overlay_action)
     bpy.utils.unregister_class(EFF_OT_batch_retarget_vmd)
+    bpy.utils.unregister_class(EFF_OT_import_vmd_dance)
     bpy.utils.unregister_class(EFF_OT_import_vmd_camera)
     bpy.utils.unregister_class(EFF_OT_import_vmd)

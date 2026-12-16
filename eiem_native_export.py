@@ -204,6 +204,22 @@ def write_format3_native_assets(library_path, mod_id, templates, meshes,
         ctypes.cast(input_buffer, ctypes.POINTER(ctypes.c_ubyte)), len(input_bytes),
         str(output_path), response, len(response))
     message = response.value.decode('utf-8', 'replace')
+    if status and 'snapshot signature/version' in message and any(
+            len(row.get('authorData', b'')) >= 12 and row['authorData'][:12] == b'EFFMESH\x00\x07\x00\x00\x00'
+            for row in meshes):
+        legacy_meshes = [
+            dict(row, authorData=format_io._unwrap_mesh_snapshot(row['authorData']))
+            if len(row.get('authorData', b'')) >= 12 and row['authorData'][:12] == b'EFFMESH\x00\x07\x00\x00\x00'
+            else row
+            for row in meshes
+        ]
+        input_bytes = _typed_author_input(mod_id, templates, legacy_meshes, textures)
+        input_buffer = ctypes.c_char_p(input_bytes)
+        response = ctypes.create_string_buffer(65536)
+        status = library.EFF_AuthorAssets_ExportTypedW(
+            ctypes.cast(input_buffer, ctypes.POINTER(ctypes.c_ubyte)), len(input_bytes),
+            str(output_path), response, len(response))
+        message = response.value.decode('utf-8', 'replace')
     if status:
         raise ValueError(message or 'Format 3 native author DLL failed')
     return message

@@ -56,8 +56,9 @@ def ensure(root, state, *, migrate=False):
     """Restore a missing local compiler input without consulting any game index."""
     text = root.get(SOURCE_KEY)
     if text:
-        expected = cache_root() / text.get('eff_effect_source_digest', '').lower()
-        if state.get('source') != str(expected) or not _cache_present(expected, check_files=migrate):
+        digest = text.get('eff_effect_source_digest', '')
+        expected = eiem_format.effect_source_cache_dir(cache_root(), digest)
+        if not digest or state.get('source') != str(expected) or not _cache_present(expected, check_files=migrate):
             restore(state, text)
         return
     source = Path(state['source'])
@@ -70,8 +71,8 @@ def ensure(root, state, *, migrate=False):
 
 
 def _cache_present(source, *, check_files):
-    receipt = source / 'source' / 'generated-files.json'
-    if not all((source / relative).is_file() for _, relative in SOURCE_FILES) or not receipt.is_file():
+    receipt = eiem_format._win_io_path(source / 'source' / 'generated-files.json')
+    if not all(eiem_format._win_io_path(source / relative).is_file() for _, relative in SOURCE_FILES) or not receipt.is_file():
         return False
     if not check_files:
         return True
@@ -79,6 +80,6 @@ def _cache_present(source, *, check_files):
     # the bytes before it can reuse an output.
     try:
         files = json.loads(receipt.read_bytes())['files']
-        return all(document.safe_path(source, relative).is_file() for relative in files)
+        return all(eiem_format._win_io_path(document.safe_path(source, relative)).is_file() for relative in files)
     except (OSError, ValueError, KeyError, TypeError):
         return False

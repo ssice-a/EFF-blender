@@ -768,7 +768,7 @@ def export_clips(obj, addon, include_hotkeys=True, *, clips=None, control_record
             raise ValueError('形态动画暂不导出驱动器或 NLA，请先烘焙为独立 Action')
         if clip.end<=clip.start or not math.isfinite(clip.speed) or clip.speed<=0 or clip.sample_rate<1: raise ValueError('动画范围、采样率或速度无效：'+clip.label)
         fps=bpy.context.scene.render.fps/bpy.context.scene.render.fps_base
-        duration=(clip.end-clip.start)/fps;count=max(2,math.ceil(duration*clip.sample_rate)+1)
+        duration=(clip.end-clip.start)/fps;count=max(2,math.ceil(duration*clip.sample_rate-1e-4)+1)
         found=shape_curves(obj,clip);channels={}
         for name,curve in found.items():
             key=keys.key_blocks[name]
@@ -793,6 +793,75 @@ def export_clips(obj, addon, include_hotkeys=True, *, clips=None, control_record
         if not channels:continue
         result.append(dict(id=runtime_identity(clip),_groupIdentity=clip.identity,label=clip.label,key=clip.hotkey if include_hotkeys else '',duration=duration,speed=clip.speed,speedVariable=clip.speed_variable or None,loop=clip.loop,autoplay=clip.autoplay,sample_rate=clip.sample_rate,channels=channels))
     return result
+
+def suspend_unrelated_meshes(scene, rigs):
+    """Temporarily hide scene Mesh objects not referenced by any sampled rig's
+    constraints, drivers, or parent chain so per-frame depsgraph evaluation does
+    not recompute high-poly shape keys, armature skinning, and cloth modifiers
+    thousands of times while sampling bone poses."""
+    keep = set()
+    def _mark(target):
+        if target is not None and hasattr(target, 'as_pointer'):
+            keep.add(target.as_pointer())
+    for rig in rigs:
+        if rig is None:
+            continue
+        cur = getattr(rig, 'parent', None)
+        while cur is not None:
+            _mark(cur)
+            cur = getattr(cur, 'parent', None)
+        for con in getattr(rig, 'constraints', ()):
+            _mark(getattr(con, 'target', None))
+        pose = getattr(rig, 'pose', None)
+        if pose is not None:
+            for pb in pose.bones:
+                for con in pb.constraints:
+                    _mark(getattr(con, 'target', None))
+                    for sub in ('pole_target', 'target_space_object'):
+                        _mark(getattr(con, sub, None))
+        ad = getattr(rig, 'animation_data', None)
+        if ad is not None:
+            for drv in getattr(ad, 'drivers', ()):
+                driver = getattr(drv, 'driver', None)
+                if driver is not None:
+                    for var in getattr(driver, 'variables', ()):
+                        for tgt in getattr(var, 'targets', ()):
+                            _mark(getattr(tgt, 'id', None))
+    def _has_hide_anim(ob):
+        ad = getattr(ob, 'animation_data', None)
+        if ad is None:
+            return False
+        for drv in getattr(ad, 'drivers', ()):
+            if getattr(drv, 'data_path', '') == 'hide_viewport':
+                return True
+        act = getattr(ad, 'action', None)
+        if act is not None:
+            for fc in getattr(act, 'fcurves', ()):
+                if getattr(fc, 'data_path', '') == 'hide_viewport':
+                    return True
+        return False
+    suspended = []
+    for ob in getattr(scene, 'objects', ()):
+        if (getattr(ob, 'type', None) == 'MESH'
+                and not getattr(ob, 'hide_viewport', True)
+                and getattr(ob, 'library', None) is None
+                and hasattr(ob, 'as_pointer') and ob.as_pointer() not in keep
+                and not _has_hide_anim(ob)):
+            try:
+                ob.hide_viewport = True
+                suspended.append(ob)
+            except (AttributeError, RuntimeError):
+                pass
+    return suspended
+
+
+def restore_suspended_meshes(suspended):
+    for ob in suspended:
+        try:
+            ob.hide_viewport = False
+        except (AttributeError, RuntimeError):
+            pass
+
 
 def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids=None):
     result=[];scene=bpy.context.scene;fps=scene.render.fps/scene.render.fps_base
@@ -825,7 +894,7 @@ def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids
         if has_game_bone_curves(obj,selected) and not clip.game_clock:
             raise ValueError(clip.label+' 包含游戏骨骼，请启用「跟随游戏动作」后导出。')
         duration=(clip.end-clip.start)/fps
-        count=max(2,math.ceil(duration*clip.sample_rate)+1)
+        count=max(2,math.ceil(duration*clip.sample_rate-1e-4)+1)
         face_tracks={name:[min(1,max(0,float(curve.evaluate(clip.start+(clip.end-clip.start)*i/(count-1)))))
                            for i in range(count)] for name,curve in facial.items()}
         tracks={name:[] for name in selected}
@@ -835,6 +904,7 @@ def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids
         original_action=animation.action
         original_slot=getattr(animation,'action_slot',None)
         old_pose=[(obj.pose.bones[name],obj.pose.bones[name].matrix_basis.copy()) for name in selected]
+        suspended=suspend_unrelated_meshes(scene,(obj,)) if selected else []
         try:
             animation.action=clip.action
             if hasattr(clip.action,'slots'):
@@ -843,10 +913,12 @@ def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids
                 if slot is None:raise ValueError('骨骼/挂点动画缺少匹配的 Action 插槽：'+clip.label)
                 animation.action_slot=slot
             depsgraph=bpy.context.evaluated_depsgraph_get()
+            depsgraph.update()
+            prev_rot={}
             for index in range(count if selected else 0):
                 frame=clip.start+(clip.end-clip.start)*index/(count-1)
                 whole=math.floor(frame);scene.frame_set(whole,subframe=frame-whole)
-                depsgraph.update();evaluated=obj.evaluated_get(depsgraph)
+                evaluated=obj.evaluated_get(depsgraph)
                 pose_bones=evaluated.pose.bones
                 for name in selected:
                     pose=pose_bones.get(name)
@@ -860,11 +932,16 @@ def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids
                                              for r in range(4) for c in range(4))>1e-4):
                         raise ValueError('骨骼/挂点动画包含不可表达的剪切或缩放：'+name)
                     rotation.normalize()
+                    pq=prev_rot.get(name)
+                    if pq is not None and pq.dot(rotation)<0.0:
+                        rotation.negate()
+                    prev_rot[name]=rotation.copy()
                     sample=tuple(position)+(rotation.x,rotation.y,rotation.z,rotation.w)+tuple(scale)
                     if not all(math.isfinite(value) for value in sample):
                         raise ValueError('骨骼/挂点动画包含无效 TRS：'+name)
                     tracks[name].append(sample)
         finally:
+            restore_suspended_meshes(suspended)
             animation.action=original_action
             if original_action and original_slot is not None:animation.action_slot=original_slot
             if not had_animation:obj.animation_data_clear()
@@ -912,13 +989,15 @@ def _camera_cut_indices(obj, clip, frames):
     cuts = []
     for i in range(len(frames) - 1):
         f0, f1 = frames[i], frames[i + 1]
-        if any(a - 1e-5 <= f0 < b - 1e-5 and b <= f1 + 1e-5 for a, b in intervals):
+        if any(f0 < b - 1e-5 and b <= f1 + 1e-5 for _a, b in intervals):
             cuts.append(i)
     return cuts
 
 
 def export_camera_clips(obj, addon, include_hotkeys=True, *, anchor_rig=None, clips=None, animation_ids=None):
-    """Sample CAMERA object(s) relative to anchor_rig into Unity camera TRS + vertical FOV + hard cuts."""
+    """Sample CAMERA object(s) relative to anchor_rig into Unity camera TRS + vertical FOV + hard cuts,
+    or emit a lossless EFF_CAMERA_VMD_CURVES/1 payload when camera_use_vmd_curve is enabled."""
+    import os
     result = []
     if obj.type != 'CAMERA' or not obj.data:
         return result
@@ -934,8 +1013,34 @@ def export_camera_clips(obj, addon, include_hotkeys=True, *, anchor_rig=None, cl
             raise ValueError('相机动画缺少 Action：' + clip.label)
         if clip.end <= clip.start or not math.isfinite(clip.speed) or clip.speed <= 0 or clip.sample_rate < 1:
             raise ValueError('相机动画范围、采样率或速度无效：' + clip.label)
+        space = getattr(clip, 'camera_space', 'stage') or 'stage'
+        height_ref = float(getattr(clip, 'camera_height_ref', 0.0) or 0.0)
+        height_scale_mode = getattr(clip, 'camera_height_scale_mode', 'uniform') or 'uniform'
+        raw_vmd = (getattr(clip, 'camera_vmd_path', '') or '').strip()
+        if getattr(clip, 'camera_use_vmd_curve', False) and raw_vmd:
+            resolved_vmd = bpy.path.abspath(raw_vmd)
+            if not os.path.isfile(resolved_vmd):
+                raise ValueError('镜头曲线引用的源 VMD 文件不存在（可关闭「无损原版 VMD 曲线」改用 Blender 采样导出）：' + resolved_vmd)
+            if __package__:
+                from . import eiem_vmd_import
+            else:
+                import eiem_vmd_import
+            curve_clip = eiem_vmd_import.build_vmd_camera_curve_clip(
+                resolved_vmd, runtime_identity(clip), clip.label,
+                scale=float(getattr(clip, 'camera_vmd_scale', 0.08) or 0.08),
+                start=int(getattr(clip, 'camera_vmd_start', 0) or 0),
+                end=int(getattr(clip, 'camera_vmd_end', -1)),
+                space=space, height_ref=height_ref, height_scale_mode=height_scale_mode,
+                loop=bool(clip.loop), autoplay=bool(clip.autoplay),
+                key=clip.hotkey if include_hotkeys else '')
+            curve_clip['_groupIdentity'] = clip.identity
+            curve_clip['speed'] = clip.speed
+            curve_clip['speedVariable'] = clip.speed_variable or None
+            curve_clip['sample_rate'] = int(clip.sample_rate)
+            result.append(curve_clip)
+            continue
         duration = (clip.end - clip.start) / fps
-        count = max(2, math.ceil(duration * clip.sample_rate) + 1)
+        count = max(2, math.ceil(duration * clip.sample_rate - 1e-4) + 1)
         frames = [clip.start + (clip.end - clip.start) * i / (count - 1) for i in range(count)]
         cam_slot = _camera_data_slot(obj, clip)
         cam_data_curves = curves(clip.action, cam_slot.handle, 'CAMERA') if cam_slot is not None else []
@@ -962,6 +1067,7 @@ def export_camera_clips(obj, addon, include_hotkeys=True, *, anchor_rig=None, cl
                 cam_anim.action = clip.action
                 cam_anim.action_slot = cam_slot
             depsgraph = bpy.context.evaluated_depsgraph_get()
+            prev_cam_rot = None
             for frame in frames:
                 whole = math.floor(frame)
                 scene.frame_set(whole, subframe=frame - whole)
@@ -973,6 +1079,9 @@ def export_camera_clips(obj, addon, include_hotkeys=True, *, anchor_rig=None, cl
                 local_unity = inverse_basis @ local_blender @ cam_flip
                 pos, rot, _scale = local_unity.decompose()
                 rot.normalize()
+                if prev_cam_rot is not None and prev_cam_rot.dot(rot) < 0.0:
+                    rot.negate()
+                prev_cam_rot = rot.copy()
                 sample = (float(pos.x), float(pos.y), float(pos.z),
                           float(rot.x), float(rot.y), float(rot.z), float(rot.w),
                           1.0, 1.0, 1.0)
@@ -1003,8 +1112,7 @@ def export_camera_clips(obj, addon, include_hotkeys=True, *, anchor_rig=None, cl
             duration=duration, speed=clip.speed, speedVariable=clip.speed_variable or None,
             loop=clip.loop, autoplay=clip.autoplay, sample_rate=int(clip.sample_rate),
             transforms=transforms, fovs=fovs, nears=nears,
-            space=getattr(clip, 'camera_space', 'stage') or 'stage',
-            height_ref=float(getattr(clip, 'camera_height_ref', 0.0) or 0.0),
+            space=space, height_ref=height_ref, height_scale_mode=height_scale_mode,
             cuts=cuts))
     return result
 
@@ -1082,7 +1190,18 @@ class EFF_PG_bone_animation(bpy.types.PropertyGroup):
     camera_space: EnumProperty(name='镜头空间',items=(
         ('stage','舞台空间（锁定起点）','起始瞬间锁定角色锚点'),
         ('actor','跟随角色（实时锚点）','每帧跟随角色实时位置与朝向')),default='stage')
-    camera_height_ref: FloatProperty(name='参考身高（米）',default=0.0,min=0.0,soft_max=2.5)
+    camera_height_ref: FloatProperty(name='参考身高（米）',default=0.0,min=0.0,soft_max=2.5,
+                                     description='0 不缩放；填源模型头高×比例（Tda 约 1.2204）可按角色身高自动对齐镜位')
+    camera_height_scale_mode: EnumProperty(name='身高缩放模式',items=(
+        ('y_only','仅高度与镜距（推荐舞蹈/多人）','按身高缩放垂直 Y 高度与极坐标镜距，保持多人水平构图不跑偏'),
+        ('uniform','全轴等比（单人近景）','X/Y/Z 与镜距按身高全轴等比缩放')),default='uniform')
+    camera_use_vmd_curve: BoolProperty(name='无损原版 VMD 曲线 (camera.curve=1)',default=False,
+                                       description='直接导出原版 VMD 6 通道贝塞尔极坐标曲线与 1 帧硬切（关闭则导出手修后的 Blender 相机采样）')
+    camera_vmd_path: StringProperty(name='源镜头 VMD',subtype='FILE_PATH',
+                                    description='用于 camera.curve=1 无损导出的原始 VMD 镜头文件路径')
+    camera_vmd_scale: FloatProperty(name='VMD 位移比例',default=0.08,min=0.001,soft_max=1.0,options={'HIDDEN'})
+    camera_vmd_start: IntProperty(name='VMD 起始帧',default=0,min=0,options={'HIDDEN'})
+    camera_vmd_end: IntProperty(name='VMD 结束帧',default=-1,min=-1,options={'HIDDEN'})
     camera_data_slot_handle: IntProperty(options={'HIDDEN'})
     audio_path: StringProperty(name='配乐 / 语音文件',subtype='FILE_PATH',
                                description='可选 WAV/MP3/FLAC/M4A 音频文件，随该动画同步播放（自动使用 script_version=3）')

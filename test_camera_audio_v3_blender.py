@@ -241,7 +241,45 @@ def main():
             assert 'Bip001_L_UpperArm' in ov_bones and 'Bip001_R_UpperArm' in ov_bones, f'missing arm overlay bones: {ov_bones}'
             assert 'Bip001' in ov_bones, f'missing hip_z_offset root bone in overlay: {ov_bones}'
             assert 'Bip001_Spine' not in ov_bones, f'untouched Spine leaked into overlay: {ov_bones}'
-        print('PASS test_camera_audio_v3_blender: Stages 1-5 VMD camera, batch multi-rig retarget, compensation & overlay extraction')
+
+            # Stage 6 Blender test: one-click VMD Dance import wizard + lossless camera.curve=1 + y_only export!
+            assert hasattr(bpy.ops.eiem, 'import_vmd_dance'), 'eiem.import_vmd_dance not registered'
+            dance_res = eiem_vmd_import.import_vmd_dance(
+                bpy.context, addon.shape_animation, str(motion_vmd), [rig_girl, rig_loli],
+                camera_filepath=str(vmd_path), audio_filepath=str(wav_path), rate=30)
+            assert len(dance_res['groups']) == 2
+            assert dance_res['camera'] is not None and dance_res['camera']['use_vmd_curve'] is True
+            assert dance_res['camera']['height_scale_mode'] == 'y_only'
+            assert abs(dance_res['camera']['height_ref'] - 1.2204) < 1e-4, f"unexpected auto height_ref: {dance_res['camera']['height_ref']}"
+            assert dance_res['audio'] == str(wav_path.resolve())
+            assert any('未指定源 PMX' in w for w in dance_res['warnings']), f'expected missing PMX warning, got {dance_res["warnings"]}'
+
+            dance_cam_obj = dance_res['camera']['camera']
+            curve_exports = addon.shape_animation.export_camera_clips(dance_cam_obj, addon)
+            assert len(curve_exports) == 1
+            ce = curve_exports[0]
+            assert 'curve' in ce and len(ce['curve']['keys']) == 4
+            assert ce['height_scale_mode'] == 'y_only'
+            assert abs(ce['height_ref'] - 1.2204) < 1e-4
+
+            curve_mod_dir = tmp_path / 'exported_curve_dance_mod'
+            curve_mod_dir.mkdir()
+            written_curve = author_format3.write_format3_directory(
+                curve_mod_dir, 'BlenderDanceCurveTest', [], {}, [], [], [], [], [],
+                mod_type='logic',
+                camera_animations=curve_exports,
+                animation_library=dll if dll.is_file() else None,
+            )
+            cam_sec = next(v for k, v in written_curve['_ini'].items() if k.startswith('Animation'))
+            assert cam_sec.get('camera.curve') == '1'
+            assert cam_sec.get('camera.height_scale_mode') == 'y_only'
+            assert abs(float(cam_sec.get('camera.height_ref', '0')) - 1.2204) < 1e-4
+            if dll.is_file():
+                ini_bytes2 = (curve_mod_dir / 'mod.ini').read_bytes()
+                buf2 = ctypes.create_string_buffer(65536)
+                status2 = fn(str(curve_mod_dir), ctypes.c_char_p(ini_bytes2), len(ini_bytes2), buf2, len(buf2))
+                assert status2 == 0, f'C++ validate curve failed: {buf2.value.decode("utf-8", errors="replace")}'
+        print('PASS test_camera_audio_v3_blender: Stages 1-6 VMD camera curve, one-click dance, batch retarget & overlay')
     finally:
         addon.unregister()
 

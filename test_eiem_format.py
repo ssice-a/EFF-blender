@@ -274,6 +274,49 @@ class FormatTests(unittest.TestCase):
             self.assertNotIn("draw", parser["RenderBody"])
             self.assertEqual(parser["ResourceBody"]["path"], "meshes/body.mesh")
 
+    def test_mesh_snapshot_v7_compression_and_legacy_v6_compat(self):
+        payload = self.mesh_payload()
+        n = 400
+        payload["vertex_count"] = n
+        payload["vertices"] = [float(i % 7) * 0.1 for i in range(n * 3)]
+        payload["normals"] = [0.0, 0.0, 1.0] * n
+        payload["tangents"] = [1.0, 0.0, 0.0, 1.0] * n
+        payload["uvs"] = [[0.25, 0.75] * n] + [[] for _ in range(7)]
+        payload["indices"] = [0, 1, 2] * 100
+        payload["submeshes"] = [(0, 0, 300, 0, 0, n)]
+        payload["blend_vertices"] = [
+            (i, (0.01, 0.02, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)) for i in range(n)
+        ]
+        payload["blend_frames"] = [("Smile", 0, n, False, False, False)]
+        payload["blend_channels"] = [("Smile", 12345, 0, 1)]
+        payload["blend_weights"] = [100.0]
+
+        v6 = eiem_format.encode_mesh(payload, compress=False)
+        v7 = eiem_format.encode_mesh(payload, compress=True)
+        self.assertEqual(v6[:12], b"EFFMESH\x00\x06\x00\x00\x00")
+        self.assertEqual(v7[:12], b"EFFMESH\x00\x07\x00\x00\x00")
+        self.assertLess(len(v7), len(v6) // 4)
+        self.assertEqual(eiem_format._unwrap_mesh_snapshot(v7), v6)
+        self.assertEqual(eiem_format.mesh_snapshot_geometry(v7), eiem_format.mesh_snapshot_geometry(v6))
+        self.assertEqual(len(eiem_format.decode_mesh(v7)["blend_vertices"]), n)
+        self.assertEqual(len(eiem_format.decode_mesh(v6)["blend_vertices"]), n)
+        with self.assertRaisesRegex(ValueError, "trailing"):
+            eiem_format.decode_mesh(v7 + b"extra")
+        with self.assertRaisesRegex(ValueError, "corrupt"):
+            eiem_format.decode_mesh(v7[:16] + b"not-valid-zlib")
+
+    def test_writer_handles_numpy_arrays_and_generators(self):
+        import numpy as np
+        writer = eiem_format.Writer()
+        writer.floats(np.array([1.0, 2.5, -3.0], dtype=np.float32))
+        writer.uints(np.array([4, 5, 6], dtype=np.uint32))
+        writer.skin(((1.0, 0.0, 0.0, 0.0), (0, 0, 0, 0)) for _ in range(2))
+        writer.blend_vertices((i, (0.1, 0.2, 0.3), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)) for i in range(2))
+        reader = eiem_format.Reader(bytes(writer.data))
+        self.assertEqual(reader.floats(), [1.0, 2.5, -3.0])
+        self.assertEqual(reader.array("I", 3), [4, 5, 6])
+        self.assertEqual(len(reader.data) - reader.pos, 2 * 32 + 2 * 40)
+
 
 if __name__ == "__main__":
     unittest.main()

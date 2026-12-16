@@ -87,16 +87,42 @@ def sync_new_shape_controls(obj):
             add_shape_control(obj, key.name, automatic=True)
 
 
+_SHAPE_META_CACHE = {}
+
+
+def _blend_shape_channel_lookup(mesh):
+    raw = mesh.get("eiem_blend_shapes_json", "")
+    if not raw:
+        return {}
+    use_cache = isinstance(raw, str)
+    if use_cache:
+        cached = _SHAPE_META_CACHE.get(raw)
+        if cached is not None:
+            return cached
+    lookup = {}
+    for channel in parse_json_property(mesh, "eiem_blend_shapes_json", []):
+        frames = channel.get("frames", [])
+        cname = channel["name"]
+        multi = len(frames) != 1
+        for frame in frames:
+            fkey = frame.get("key")
+            if fkey is not None:
+                lookup[fkey] = (cname, multi)
+    if use_cache:
+        if len(_SHAPE_META_CACHE) > 64:
+            _SHAPE_META_CACHE.clear()
+        _SHAPE_META_CACHE[raw] = lookup
+    return lookup
+
+
 def shape_channel_name(obj, key):
     channel_name = key.name
-    for channel in parse_json_property(
-            obj.data, "eiem_blend_shapes_json", []):
-        if any(frame.get("key") == key.name
-               for frame in channel.get("frames", [])):
-            if len(channel["frames"]) != 1:
-                raise ValueError(
-                    "多帧形态键暂不支持切换控制：" + key.name)
-            channel_name = channel["name"]
+    entry = _blend_shape_channel_lookup(obj.data).get(key.name)
+    if entry is not None:
+        if entry[1]:
+            raise ValueError(
+                "多帧形态键暂不支持切换控制：" + key.name)
+        channel_name = entry[0]
     if (not channel_name.strip() or channel_name != channel_name.strip()
             or any(char in channel_name for char in "=\r\n")
             or len(channel_name.encode("utf-8")) >= 192):

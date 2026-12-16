@@ -202,7 +202,7 @@ def externalize(edit, payload):
                 lines.append(format_io.material_import_line(document.dumps(imported)))
             resources['materials'][rid] = dict(id=rid, label=current['m_Name'],
                 sourcePath=source['path'], sourceAsset=source['asset'],
-                sourcePrefab=imported.get('sourcePrefab', ''),
+                sourcePrefab=imported.get('sourcePrefab') or template_spec.get('sourcePrefab') or reader.manifest.get('prefab', ''),
                 nativeTypeHash=template_spec['native'].get('typeHash', '00' * 16),
                 textureEdits=bindings, authorData=('\n'.join(lines) + '\n').encode('utf-8'), fieldData={})
         elif spec['classId'] == 28:
