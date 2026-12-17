@@ -18,6 +18,14 @@ EFF panels appear in the 3D View sidebar. Move the pointer over a 3D View, press
 - 追加骨架上由已选蒙皮使用的 EFF 物理组会随动画包导出。游戏用该动画的骨骼姿态作为原生物理的输入，物理组可作用于已有关键帧的骨骼。
 - 游戏内用 **Ins → 动画组** 下拉框直接切换播放。
 
+### 表情控制
+
+在 **N → EFF → 表情控制** 中，导入带 `face/` 目录的 AnimeStudio 源包时会自动绑定对应角色的原生 `SkeletalMorph` Avatar 与可用表情预设（武器/道具骨架自动跳过，不误绑）。也可手动加载本地 `avatar.json` / `presets.json`。
+
+- **实时解算**：拖动眼部/眉毛/嘴部/材质情绪滑块时，纯 NumPy 向量化解算器实时同步驱动面部骨骼、网格矫正形态键（Corrective BlendShapes）以及材质情绪预览节点（绝不修改导出的 `eiem_float.*` 序列化基线）。支持交互单侧自动 **左右镜像**（播放时间轴时自动禁用以保护不对称眨眼）和 **排除眼球骨骼**。
+- **3D 表情控制板**：点击 **生成 3D 表情控制板** 在角色头部旁生成独立的轻量化控制骨架（`*_FacePicker`，按正面视图左右对齐并父级挂载到角色骨架），不在游戏骨架上写入任何 Blender Driver，支持无帧滞后动画回放与一键烘焙到 `EFF 表情 · *` 曲线，且自动被动画组与导出清单忽略。
+- **预设与产出**：支持应用/叠加 `Pose`/`Emotion` 预设（可按部位遮罩和强度缩放）、保存自定义预设、将动态 `Anim` 曲线加载至当前或新建 Blender 5.2 Slotted Action，并支持 4 种导出形态：① 保留原生 `EFF 表情 · *` 曲线随动画 Mod 导出；② 烘焙为面部骨骼 Pose Action；③ 隔离身体姿势与无关形态键的精确网格 `ShapeKey` 烘焙；④ 导出符合 `script_version=2` 与 128 规则上限的 EFF INI `[Rule]` 代码片段。详见主仓库 [表情系统与面部操控文档](../../docs/facial-expression-rig-and-control.md)。
+
 ### 导出与更新
 
 在 **N → EFF → 导出 Mod**，用 **导出所选 Mod** 从当前选择生成整包。用 **按列表导出** 从 **Mod 包详细** 页签中的清单生成整包。两种方式都在文件选择器确认输出位置。

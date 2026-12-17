@@ -96,7 +96,7 @@ def _script_projection(source, manifest, catalog, workspace, edit):
                    (edit or {}).get('emitters', {}).get('added', [])):
         required.update(r['template'].casefold() for r in values if r.get('template'))
     for row in manifest.get('serializedFiles', []):
-        with document.safe_path(source, row['snapshot']['file']).open('rb') as stream:
+        with document.source_io_path(source, row['snapshot']['file']).open('rb') as stream:
             metadata = stream.read(48 + row['header']['metadataSize'])
         _, _, scripts = _object_table(metadata, row)
         required.update(scripts)
@@ -109,7 +109,7 @@ def _script_projection(source, manifest, catalog, workspace, edit):
         kept = [o for o in row['objects'] if row['cab'].casefold() + ':' + str(o['pathId']) in required]
         if not kept or len(kept) == len(row['objects']) or any(o['classId'] == 142 for o in kept):
             continue
-        data = document.safe_path(source, row['snapshot']['file']).read_bytes()
+        data = document.source_io_path(source, row['snapshot']['file']).read_bytes()
         document.require(len(data) == row['snapshot']['size'] and document.digest(data) == row['snapshot']['sha256'].upper(),
                          '作者脚本底稿摘要不一致')
         count_at, table_end, _ = _object_table(data, row)
@@ -148,7 +148,7 @@ def _script_projection(source, manifest, catalog, workspace, edit):
 
 def author_projection(source, workspace, edit):
     source = Path(source)
-    manifest = json.loads((source / 'source/manifest.json').read_bytes())
+    manifest = json.loads(document.source_io_path(source, 'source/manifest.json').read_bytes())
     catalog = workspace.get('catalog', {})
     if not catalog.get('objects'):
         return {}, set(), workspace, edit
@@ -189,7 +189,7 @@ def author_projection(source, workspace, edit):
         'source/manifest.json': document.dumps(manifest).encode('utf-8'),
         'effect.json': document.dumps(workspace['catalog']).encode('utf-8'),
     })
-    receipt = json.loads((source / 'source/generated-files.json').read_bytes())
+    receipt = json.loads(document.source_io_path(source, 'source/generated-files.json').read_bytes())
     for name in omitted:
         receipt['files'].pop(name, None)
     for name, data in replacements.items():

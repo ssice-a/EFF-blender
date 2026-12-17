@@ -2,11 +2,12 @@
 import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
 if __package__:
-    from . import eiem_animation, eiem_vmd_face
+    from . import eiem_animation, eiem_face_rig, eiem_vmd_face
     from .eiem_vmd_import import (EFF_OT_batch_retarget_vmd, EFF_OT_extract_overlay_action,
                                   EFF_OT_import_vmd, EFF_OT_import_vmd_camera, EFF_OT_import_vmd_dance)
 else:
     import eiem_animation
+    import eiem_face_rig
     import eiem_vmd_face
     from eiem_vmd_import import (EFF_OT_batch_retarget_vmd, EFF_OT_extract_overlay_action,
                                  EFF_OT_import_vmd, EFF_OT_import_vmd_camera, EFF_OT_import_vmd_dance)
@@ -131,6 +132,8 @@ class EFF_OT_face_control(bpy.types.Operator):
             elif self.operation == 'RESET_ALL':
                 for _name, key in eiem_vmd_face.rig_face_properties(rig):
                     rig[key] = 0.0
+                if eiem_face_rig.has_avatar(rig):
+                    eiem_face_rig.evaluate_rig(rig, force=True, allow_mirror=False)
                 rig.update_tag()
             elif self.operation == 'REMOVE':
                 key = eiem_vmd_face.CONTROL_PREFIX + self.control_name.strip()
@@ -288,7 +291,7 @@ def draw_clip(layout,context,model,current):
     for owner,member in bones:
         tracks=model.bone_curves(owner,member) if member.action else {}
         has_face=bool(model.face_curves(owner,member)) if member.action else False
-        can_preview|=bool(tracks or (has_face and member.face_avatar_path))
+        can_preview|=bool(tracks or (has_face and (member.face_avatar_path or eiem_face_rig.has_avatar(owner))))
         can_edit|=bool(tracks or has_face)
         game_bones=model.has_game_bone_curves(owner,tracks)
         uses_game_bones|=game_bones
@@ -446,6 +449,8 @@ def draw_face_controls(layout, context):
     if rig is None:
         body.label(text='选中角色骨架即可手动添加与 K 帧游戏表情', icon='INFO')
         return
+    if eiem_face_rig.has_avatar(rig):
+        body.label(text='已绑定实时表情 Avatar（完整控制台见侧栏「表情控制」）', icon='CHECKMARK')
     row = body.row(align=True)
     op = row.operator('eiem.face_control', text='添加通道', icon='ADD')
     op.operation = 'ADD'

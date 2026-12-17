@@ -8,8 +8,9 @@ import bpy
 from mathutils import Matrix, Quaternion, Vector
 
 if __package__:
-    from . import eiem_vmd_face, eiem_vmd_retarget
+    from . import eiem_face_rig, eiem_vmd_face, eiem_vmd_retarget
 else:
+    import eiem_face_rig
     import eiem_vmd_face
     import eiem_vmd_retarget
 
@@ -19,7 +20,7 @@ def selection(context, addon, *, selected=None, active=None, companions=None):
     if selected is None:
         selected = context.selected_objects
         active = context.view_layer.objects.active
-    selected = list(selected)
+    selected = [obj for obj in selected if not obj.get(eiem_face_rig.PROP_PICKER_TAG)]
     rigs = {obj for obj in selected if obj.type == 'ARMATURE'}
     if not rigs or any(obj.type != 'CAMERA' and not addon.effect_editor.export_roots([obj])
                        for obj in selected if obj not in rigs):
@@ -175,12 +176,16 @@ def _bone_samples(addon, game_rig, records_by_rig, clips, scope, skeleton_ids,
             avatar = getattr(clip, 'face_avatar_path', '') or next(
                 (member.face_avatar_path for member in rig.eiem_bone_animations
                  if member.action == clip.action and member.face_avatar_path), '')
-            if not avatar:
-                print('[EFF] ' + rig.name + ' 的独立骨架无表情 Avatar，游戏表情未导出')
-            else:
+            if avatar:
                 face_plan = eiem_vmd_face.face_plan(bpy.path.abspath(avatar), faces,
                     eiem_vmd_retarget.source_bones(rig), basis, require_matching_rest=False)
                 selected.update(face_plan[0])
+            elif eiem_face_rig.has_avatar(rig):
+                face_plan = eiem_face_rig.build_legacy_face_plan(rig, faces, basis)
+                if face_plan is not None:
+                    selected.update(face_plan[0])
+            else:
+                print('[EFF] ' + rig.name + ' 的独立骨架无表情 Avatar，游戏表情未导出')
         if rig != game_rig:
             # Constraints and object placement may move unkeyed bones on an
             # isolated rig. Capture the evaluated result for the whole rig.
@@ -199,72 +204,73 @@ def _bone_samples(addon, game_rig, records_by_rig, clips, scope, skeleton_ids,
 
     result = []
     suspended = []
-    try:
-        samples = []
-        for rig, clip, transforms, faces, face_plan in plans:
-            facial = (eiem_vmd_face.sample_face(faces, face_plan, frames)
-                      if face_plan else {})
-            if transforms:
-                had_animation = rig.animation_data is not None
-                animation = rig.animation_data_create()
-                saved.append((rig, animation.action, animation.action_slot, had_animation))
-                animation.action = clip.action
-                animation.action_slot = next(slot for slot in clip.action.slots if slot.handle == clip.slot_handle)
-            samples.append((rig, transforms, facial))
-        if any(transforms for _, transforms, _ in samples):
-            suspended = model.suspend_unrelated_meshes(scene, [game_rig, *(rig for rig, _, _ in samples)])
-            depsgraph = bpy.context.evaluated_depsgraph_get()
-            depsgraph.update()
-            for index, frame in enumerate(frames):
-                whole = math.floor(frame)
-                scene.frame_set(whole, subframe=frame-whole)
-                game_world = game_rig.evaluated_get(depsgraph).matrix_world.inverted()
-                for rig, transforms, facial in samples:
-                    if not transforms:
-                        continue
-                    evaluated = rig.evaluated_get(depsgraph)
-                    placement = inverse @ game_world @ evaluated.matrix_world @ basis
-                    for name, (path, conversion, values) in transforms.items():
-                        pose = evaluated.pose.bones[name]
-                        local = pose.parent.matrix.inverted() @ pose.matrix if pose.parent else pose.matrix
-                        local = conversion @ inverse @ local @ basis
-                        if rig != game_rig:
-                            if not path:
-                                # Runtime supplies the mount for an empty path.
-                                placement = placement @ local
-                                continue
-                            if not pose.parent or (pose.parent.name in transforms and
-                                                   not transforms[pose.parent.name][0]):
-                                local = placement @ local
-                        if name in facial:
-                            local = local @ inverse @ Matrix.LocRotScale(*facial[name][index]) @ basis
-                        p, q, s = _local_trs(local, name)
-                        values.append((*p, *q, *s))
-        for rig, _, transforms, faces, _ in plans:
-            face_tracks = ({name: [min(1., max(0., float(curve.evaluate(f)))) for f in frames]
-                            for name, curve in faces.items()} if rig == game_rig else {})
-            if not transforms and not face_tracks:
-                continue
-            identity = model.runtime_identity(scope)
-            skeleton = skeleton_ids[rig]
-            tracks = [dict(path=path, samples=values)
-                      for path, _, values in transforms.values() if path]
-            data = addon.bone_animation.encode_animation(dict(
-                id=identity, skeleton=skeleton, duration=duration, sample_rate=scope.sample_rate,
-                loop=scope.loop, tracks=tracks)) if tracks else None
-            result.append(dict(id=identity, _groupIdentity=scope.identity, skeleton=skeleton, data=data,
-                label=scope.label, key=scope.hotkey if include_hotkeys else '', duration=duration,
-                speed=scope.speed, speedVariable=scope.speed_variable or None, loop=scope.loop,
-                autoplay=scope.autoplay, sample_rate=scope.sample_rate, clock='clip', face_tracks=face_tracks))
-    finally:
-        model.restore_suspended_meshes(suspended)
-        for rig, action, slot, had_animation in reversed(saved):
-            if not had_animation:
-                rig.animation_data_clear()
-            else:
-                rig.animation_data.action = action
-                if action and slot:
-                    rig.animation_data.action_slot = slot
-        if saved:
-            scene.frame_set(original_frame[0], subframe=original_frame[1])
+    with eiem_face_rig.suspend_live_solver():
+        try:
+            samples = []
+            for rig, clip, transforms, faces, face_plan in plans:
+                facial = (eiem_vmd_face.sample_face(faces, face_plan, frames)
+                          if face_plan else {})
+                if transforms:
+                    had_animation = rig.animation_data is not None
+                    animation = rig.animation_data_create()
+                    saved.append((rig, animation.action, animation.action_slot, had_animation))
+                    animation.action = clip.action
+                    animation.action_slot = next(slot for slot in clip.action.slots if slot.handle == clip.slot_handle)
+                samples.append((rig, transforms, facial))
+            if any(transforms for _, transforms, _ in samples):
+                suspended = model.suspend_unrelated_meshes(scene, [game_rig, *(rig for rig, _, _ in samples)])
+                depsgraph = bpy.context.evaluated_depsgraph_get()
+                depsgraph.update()
+                for index, frame in enumerate(frames):
+                    whole = math.floor(frame)
+                    scene.frame_set(whole, subframe=frame-whole)
+                    game_world = game_rig.evaluated_get(depsgraph).matrix_world.inverted()
+                    for rig, transforms, facial in samples:
+                        if not transforms:
+                            continue
+                        evaluated = rig.evaluated_get(depsgraph)
+                        placement = inverse @ game_world @ evaluated.matrix_world @ basis
+                        for name, (path, conversion, values) in transforms.items():
+                            pose = evaluated.pose.bones[name]
+                            local = pose.parent.matrix.inverted() @ pose.matrix if pose.parent else pose.matrix
+                            local = conversion @ inverse @ local @ basis
+                            if rig != game_rig:
+                                if not path:
+                                    # Runtime supplies the mount for an empty path.
+                                    placement = placement @ local
+                                    continue
+                                if not pose.parent or (pose.parent.name in transforms and
+                                                       not transforms[pose.parent.name][0]):
+                                    local = placement @ local
+                            if name in facial:
+                                local = local @ inverse @ Matrix.LocRotScale(*facial[name][index]) @ basis
+                            p, q, s = _local_trs(local, name)
+                            values.append((*p, *q, *s))
+            for rig, _, transforms, faces, _ in plans:
+                face_tracks = ({name: [min(1., max(0., float(curve.evaluate(f)))) for f in frames]
+                                for name, curve in faces.items()} if rig == game_rig else {})
+                if not transforms and not face_tracks:
+                    continue
+                identity = model.runtime_identity(scope)
+                skeleton = skeleton_ids[rig]
+                tracks = [dict(path=path, samples=values)
+                          for path, _, values in transforms.values() if path]
+                data = addon.bone_animation.encode_animation(dict(
+                    id=identity, skeleton=skeleton, duration=duration, sample_rate=scope.sample_rate,
+                    loop=scope.loop, tracks=tracks)) if tracks else None
+                result.append(dict(id=identity, _groupIdentity=scope.identity, skeleton=skeleton, data=data,
+                    label=scope.label, key=scope.hotkey if include_hotkeys else '', duration=duration,
+                    speed=scope.speed, speedVariable=scope.speed_variable or None, loop=scope.loop,
+                    autoplay=scope.autoplay, sample_rate=scope.sample_rate, clock='clip', face_tracks=face_tracks))
+        finally:
+            model.restore_suspended_meshes(suspended)
+            for rig, action, slot, had_animation in reversed(saved):
+                if not had_animation:
+                    rig.animation_data_clear()
+                else:
+                    rig.animation_data.action = action
+                    if action and slot:
+                        rig.animation_data.action_slot = slot
+            if saved:
+                scene.frame_set(original_frame[0], subframe=original_frame[1])
     return result

@@ -9,9 +9,10 @@ import bpy
 from mathutils import Matrix, Quaternion, Vector
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 if __package__:
-    from . import eiem_animation_ui as animation_ui, eiem_vmd_face, eiem_vmd_retarget
+    from . import eiem_animation_ui as animation_ui, eiem_face_rig, eiem_vmd_face, eiem_vmd_retarget
 else:
     import eiem_animation_ui as animation_ui
+    import eiem_face_rig
     import eiem_vmd_face
     import eiem_vmd_retarget
 
@@ -209,6 +210,8 @@ def selected_channel_plan(objects,identity='',source_action=None):
                              existing=existing,new_channels=added,
                              action=descriptor[0].action,start=descriptor[2],end=descriptor[3]))
     for obj in dict.fromkeys(objects):
+        if obj.get('eiem_face_picker'):
+            continue
         animation=obj.animation_data
         if ((obj.type in {'ARMATURE', 'CAMERA'} or eiem_effect_mounts.eligible(obj))
                 and animation and animation.action
@@ -836,10 +839,15 @@ def suspend_unrelated_meshes(scene, rigs):
                 return True
         act = getattr(ad, 'action', None)
         if act is not None:
-            for fc in getattr(act, 'fcurves', ()):
+            try:
+                fcurves = curves(act, getattr(ad, 'action_slot_handle', None), 'OBJECT')
+            except Exception:
+                fcurves = getattr(act, 'fcurves', ())
+            for fc in fcurves:
                 if getattr(fc, 'data_path', '') == 'hide_viewport':
                     return True
         return False
+    view_layers = tuple(getattr(scene, 'view_layers', ()))
     suspended = []
     for ob in getattr(scene, 'objects', ()):
         if (getattr(ob, 'type', None) == 'MESH'
@@ -847,20 +855,36 @@ def suspend_unrelated_meshes(scene, rigs):
                 and getattr(ob, 'library', None) is None
                 and hasattr(ob, 'as_pointer') and ob.as_pointer() not in keep
                 and not _has_hide_anim(ob)):
+            selected_layers = []
+            for vl in view_layers:
+                try:
+                    if ob.select_get(view_layer=vl):
+                        selected_layers.append(vl)
+                except (AttributeError, RuntimeError):
+                    pass
             try:
                 ob.hide_viewport = True
-                suspended.append(ob)
+                suspended.append((ob, selected_layers))
             except (AttributeError, RuntimeError):
                 pass
     return suspended
 
 
 def restore_suspended_meshes(suspended):
-    for ob in suspended:
+    for item in suspended:
+        if isinstance(item, tuple):
+            ob, selected_layers = item
+        else:
+            ob, selected_layers = item, ()
         try:
             ob.hide_viewport = False
         except (AttributeError, RuntimeError):
             pass
+        for vl in selected_layers:
+            try:
+                ob.select_set(True, view_layer=vl)
+            except (AttributeError, RuntimeError):
+                pass
 
 
 def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids=None):
@@ -905,48 +929,49 @@ def export_bone_clips(obj,addon,skeleton_id,include_hotkeys=True,*,animation_ids
         original_slot=getattr(animation,'action_slot',None)
         old_pose=[(obj.pose.bones[name],obj.pose.bones[name].matrix_basis.copy()) for name in selected]
         suspended=suspend_unrelated_meshes(scene,(obj,)) if selected else []
-        try:
-            animation.action=clip.action
-            if hasattr(clip.action,'slots'):
-                slot=next((item for item in clip.action.slots
-                           if item.handle==clip.slot_handle and item.target_id_type=='OBJECT'),None)
-                if slot is None:raise ValueError('骨骼/挂点动画缺少匹配的 Action 插槽：'+clip.label)
-                animation.action_slot=slot
-            depsgraph=bpy.context.evaluated_depsgraph_get()
-            depsgraph.update()
-            prev_rot={}
-            for index in range(count if selected else 0):
-                frame=clip.start+(clip.end-clip.start)*index/(count-1)
-                whole=math.floor(frame);scene.frame_set(whole,subframe=frame-whole)
-                evaluated=obj.evaluated_get(depsgraph)
-                pose_bones=evaluated.pose.bones
-                for name in selected:
-                    pose=pose_bones.get(name)
-                    if pose is None: raise ValueError('求值后的骨架缺少骨骼：'+name)
-                    local=pose.matrix.copy()
-                    if pose.parent: local=pose.parent.matrix.inverted()@local
-                    local=rest_conversion[name]@inverse_basis@local@basis
-                    position,rotation,scale=local.decompose()
-                    rebuilt=Matrix.LocRotScale(position,rotation,scale)
-                    if (max(abs(local[r][c]-rebuilt[r][c])
-                                             for r in range(4) for c in range(4))>1e-4):
-                        raise ValueError('骨骼/挂点动画包含不可表达的剪切或缩放：'+name)
-                    rotation.normalize()
-                    pq=prev_rot.get(name)
-                    if pq is not None and pq.dot(rotation)<0.0:
-                        rotation.negate()
-                    prev_rot[name]=rotation.copy()
-                    sample=tuple(position)+(rotation.x,rotation.y,rotation.z,rotation.w)+tuple(scale)
-                    if not all(math.isfinite(value) for value in sample):
-                        raise ValueError('骨骼/挂点动画包含无效 TRS：'+name)
-                    tracks[name].append(sample)
-        finally:
-            restore_suspended_meshes(suspended)
-            animation.action=original_action
-            if original_action and original_slot is not None:animation.action_slot=original_slot
-            if not had_animation:obj.animation_data_clear()
-            scene.frame_set(original_frame,subframe=original_subframe)
-            for bone,matrix in old_pose:bone.matrix_basis=matrix
+        with eiem_face_rig.suspend_live_solver():
+            try:
+                animation.action=clip.action
+                if hasattr(clip.action,'slots'):
+                    slot=next((item for item in clip.action.slots
+                               if item.handle==clip.slot_handle and item.target_id_type=='OBJECT'),None)
+                    if slot is None:raise ValueError('骨骼/挂点动画缺少匹配的 Action 插槽：'+clip.label)
+                    animation.action_slot=slot
+                depsgraph=bpy.context.evaluated_depsgraph_get()
+                depsgraph.update()
+                prev_rot={}
+                for index in range(count if selected else 0):
+                    frame=clip.start+(clip.end-clip.start)*index/(count-1)
+                    whole=math.floor(frame);scene.frame_set(whole,subframe=frame-whole)
+                    evaluated=obj.evaluated_get(depsgraph)
+                    pose_bones=evaluated.pose.bones
+                    for name in selected:
+                        pose=pose_bones.get(name)
+                        if pose is None: raise ValueError('求值后的骨架缺少骨骼：'+name)
+                        local=pose.matrix.copy()
+                        if pose.parent: local=pose.parent.matrix.inverted()@local
+                        local=rest_conversion[name]@inverse_basis@local@basis
+                        position,rotation,scale=local.decompose()
+                        rebuilt=Matrix.LocRotScale(position,rotation,scale)
+                        if (max(abs(local[r][c]-rebuilt[r][c])
+                                                 for r in range(4) for c in range(4))>1e-4):
+                            raise ValueError('骨骼/挂点动画包含不可表达的剪切或缩放：'+name)
+                        rotation.normalize()
+                        pq=prev_rot.get(name)
+                        if pq is not None and pq.dot(rotation)<0.0:
+                            rotation.negate()
+                        prev_rot[name]=rotation.copy()
+                        sample=tuple(position)+(rotation.x,rotation.y,rotation.z,rotation.w)+tuple(scale)
+                        if not all(math.isfinite(value) for value in sample):
+                            raise ValueError('骨骼/挂点动画包含无效 TRS：'+name)
+                        tracks[name].append(sample)
+            finally:
+                restore_suspended_meshes(suspended)
+                animation.action=original_action
+                if original_action and original_slot is not None:animation.action_slot=original_slot
+                if not had_animation:obj.animation_data_clear()
+                scene.frame_set(original_frame,subframe=original_subframe)
+                for bone,matrix in old_pose:bone.matrix_basis=matrix
         payload=addon.bone_animation.encode_animation(dict(
             id=runtime_identity(clip),skeleton=skeleton_id,duration=duration,
             sample_rate=int(clip.sample_rate),loop=clip.loop,
@@ -1312,13 +1337,18 @@ def start_preview(context,clip):
         if not member.action: raise ValueError(obj.name+'：骨骼/挂点动画缺少 Action')
         found=bone_curves(obj,member);selected=list(found)
         facial={}
-        if obj.type=='ARMATURE' and member.face_avatar_path:
+        if obj.type=='ARMATURE' and (member.face_avatar_path or eiem_face_rig.has_avatar(obj)):
             native=face_curves(obj,member)
             if native:
-                plan=eiem_vmd_face.face_plan(bpy.path.abspath(member.face_avatar_path),native,
-                    eiem_vmd_retarget.source_bones(obj),_addon.unity_transform_matrix_to_blender_basis())
-                facial=eiem_vmd_face.sample_face(native,plan,source_frames)
-                facial={name:samples for name,samples in facial.items() if name not in found}
+                basis=_addon.unity_transform_matrix_to_blender_basis()
+                if member.face_avatar_path:
+                    plan=eiem_vmd_face.face_plan(bpy.path.abspath(member.face_avatar_path),native,
+                        eiem_vmd_retarget.source_bones(obj),basis)
+                else:
+                    plan=eiem_face_rig.build_legacy_face_plan(obj,native,basis)
+                if plan is not None:
+                    facial=eiem_vmd_face.sample_face(native,plan,source_frames)
+                    facial={name:samples for name,samples in facial.items() if name not in found}
         if not selected and not facial:continue
         if obj.as_pointer() in seen: raise ValueError('动画组重复包含同一对象：'+obj.name)
         seen.add(obj.as_pointer());planned_bones.append((obj,found,selected,facial))

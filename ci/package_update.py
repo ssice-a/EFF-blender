@@ -26,15 +26,40 @@ def build(output, revision, name=None, framework_root=None):
     nativepack = framework / 'tools' / 'nativepack'
     if not (nativepack / 'author_format3.py').is_file() or not (nativepack / 'effect_native.py').is_file():
         raise FileNotFoundError('Missing pinned EFF nativepack Python sources')
+    excluded_nativepack = {
+        'compiled_store', 'ini_package', 'ini_reader', 'payload',
+        'resource_file', 'runtime_controls', 'shape_animation', 'texture_fields',
+    }
+    excluded_addon_scripts = {'eiem_pmx_actor_packer.py'}
     shutil.copytree(nativepack, package / 'nativepack',
                     ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'test_*.py', '*_experiment.py',
                                                   'verify_*.py', '*.dll', '*.exe', '*.pyd',
-                                                  'compiled_store.py', 'ini_package.py', 'ini_reader.py',
-                                                  'payload.py', 'resource_file.py', 'runtime_controls.py',
-                                                  'shape_animation.py', 'texture_fields.py'))
+                                                  *(f'{m}.py' for m in sorted(excluded_nativepack))))
     for path in ROOT.glob('*.py'):
+        if path.name in excluded_addon_scripts:
+            continue
         if path.name == '__init__.py' or path.name.startswith('eiem_'):
             shutil.copy2(path, package / path.name)
+    # Guard against accidentally shipping any script that imports an excluded nativepack module.
+    for py_file in sorted(package.glob('*.py')):
+        tree = ast.parse(py_file.read_text('utf-8'), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                parts = node.module.split('.')
+                if 'nativepack' in parts:
+                    idx = parts.index('nativepack')
+                    if idx + 1 < len(parts) and parts[idx + 1] in excluded_nativepack:
+                        raise ValueError(f'{py_file.name} imports excluded nativepack.{parts[idx + 1]}')
+                    for alias in node.names:
+                        if alias.name in excluded_nativepack:
+                            raise ValueError(f'{py_file.name} imports excluded nativepack.{alias.name}')
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split('.')
+                    if 'nativepack' in parts:
+                        idx = parts.index('nativepack')
+                        if idx + 1 < len(parts) and parts[idx + 1] in excluded_nativepack:
+                            raise ValueError(f'{py_file.name} imports excluded nativepack.{parts[idx + 1]}')
     shutil.copytree(ROOT / 'physics_presets', package / 'physics_presets', dirs_exist_ok=True)
     for name_ in ('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES', 'vmd_face_map.json'):
         shutil.copy2(ROOT / name_, package / name_)

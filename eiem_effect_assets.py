@@ -88,7 +88,8 @@ def renderer_material(root, edit, renderer, index=0, *, node=None):
     if node is None:
         node = next((o for o in [root] + list(root.children_recursive)
                      if renderer in json.loads(o.get('eff_effect_components', '[]'))), None)
-    mesh = node.eff_effect.particle_mesh if node and edit.value(renderer).get('m_RenderMode') == 4 else None
+    mesh = (node.eff_effect.particle_mesh if node and edit.objects[renderer]['classId'] == 199
+            and edit.value(renderer).get('m_RenderMode') == 4 else None)
     if mesh and mesh.data.materials:
         mat = mesh.material_slots[index].material if index < len(mesh.material_slots) else None
         identity = material_identity(root, mat)
@@ -479,12 +480,12 @@ class NativeAssets:
     def __init__(self, edit, key):
         from .nativepack import type_tree
         self.codec, self.edit, self.key = type_tree, edit, key
-        self.source = Path(edit.state['source'])
-        self.manifest = json.loads((self.source / 'source/manifest.json').read_bytes())
-        self.receipt = json.loads((self.source / 'source/generated-files.json').read_bytes())['files']
-        self.files, self.rows, self.additions = {}, {}, []
         from .eiem_effect_native import Reader
         self.reader = Reader(edit)
+        self.source = self.reader.source
+        self.manifest = self.reader.manifest
+        self.receipt = self.reader.receipt
+        self.files, self.rows, self.additions = {}, {}, []
 
     def tree(self, identity):
         spec = self.edit.objects[identity]
@@ -718,6 +719,17 @@ def texture_tree(native, image, settings, snapshot=None):
     return tree
 
 
+def _material_renderers(root, edit):
+    """Visit every parsed renderer, including mixed components on one node."""
+    for node in [root] + list(root.children_recursive):
+        if node.get('eff_preview'):
+            continue
+        for identity in json.loads(node.get('eff_effect_components', '[]')):
+            if (identity in edit.state['values'] and
+                    edit.objects[identity]['classId'] in (23, 137, 199)):
+                yield node, identity
+
+
 def export_document(root, edit, snapshot=None):
     """Snapshot user assets at build/export time; preview remains lightweight."""
     from . import eiem_effect_preview as preview
@@ -763,22 +775,17 @@ def export_document(root, edit, snapshot=None):
             mesh_clones[key] = native.add(template, template + '/mesh/' + signature, tree,
                 authorDataBase64=base64.b64encode(eiem_format.encode_mesh(snapshot)).decode('ascii'))
         return mesh_clones[key]
-    for node in [root] + list(root.children_recursive):
-        if node.get('eff_preview'):
-            continue
-        ids = json.loads(node.get('eff_effect_components', '[]'))
-        renderer = next((i for i in ids if edit.objects[i]['classId'] == 199), None)
-        if not renderer:
-            continue
+    for node, renderer in _material_renderers(root, edit):
         current = copy.deepcopy(edit.value(renderer))
-        custom = node.eff_effect.particle_mesh if current.get('m_RenderMode') == 4 else None
+        particle_mesh = edit.objects[renderer]['classId'] == 199 and current.get('m_RenderMode') == 4
+        custom = node.eff_effect.particle_mesh if particle_mesh else None
         if custom and custom.data.polygons and custom.data.materials:
             count = max(p.material_index for p in custom.data.polygons) + 1
             old = current.get('m_Materials', [])
             current['m_Materials'] = [old[i] if i < len(old) else dict(m_FileID=0, m_PathID=0)
                                       for i in range(count)]
         for field in ('m_Mesh', 'm_Mesh1', 'm_Mesh2', 'm_Mesh3'):
-            if field not in current or current.get('m_RenderMode') != 4:
+            if not particle_mesh or field not in current:
                 continue
             template = preview._target(edit, renderer, [field])
             selected = custom if field == 'm_Mesh' else imported_meshes.get(template)
@@ -803,7 +810,7 @@ def export_document(root, edit, snapshot=None):
                 result['gameReferences'] = [r for r in result.get('gameReferences', [])
                                            if (r['owner'], r['field']) != (renderer, field)]
                 continue
-            mid = renderer_material(root, edit, renderer, index)
+            mid = renderer_material(root, edit, renderer, index, node=node)
             if mid:
                 current['m_Materials'][index] = native.pointer(renderer, mid)
             material_obj = material_object(root, mid)
@@ -887,7 +894,7 @@ def export_document(root, edit, snapshot=None):
             target = mesh_target(template, selected)
             if not target:
                 continue
-            if current is None:current = copy.deepcopy(edit.value(identity))
+            if current is None:current = copy.deepcopy(render_edits.get(identity, edit.value(identity)))
             parent = current
             for key in path[:-1]:parent = parent[key]
             parent[path[-1]] = native.pointer(identity, target)

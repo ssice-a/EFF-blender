@@ -257,8 +257,8 @@ def _unwrap_mesh_snapshot(data):
             raw += decomp.flush()
         except zlib.error as error:
             raise ValueError("corrupted compressed EFF mesh: " + str(error)) from error
-        if decomp.unused_data:
-            raise ValueError("unexpected trailing EFF mesh data")
+        if not decomp.eof or decomp.unused_data:
+            raise ValueError("unexpected trailing or truncated compressed EFF mesh data")
         if len(raw) != raw_len or raw[:8] != MAGIC_MESH or struct.unpack_from("<i", raw, 8)[0] != 6:
             raise ValueError("compressed EFF mesh payload mismatch")
         return raw
@@ -1004,13 +1004,14 @@ def read_format3_effect_author_resource(path, expected_id=None, expected_file=No
     return result
 
 
-def _win_io_path(path):
+def _win_io_path(path, *, recursive=False):
     """Add the Windows extended-length prefix when an absolute path nears MAX_PATH."""
     path = Path(path)
     if os.name != "nt":
         return path
     raw = str(path.resolve() if not path.is_absolute() else path)
-    if len(raw) < 240 or raw.startswith("\\\\?\\"):
+    # Recursive operations append paths that can exceed MAX_PATH even for a short root.
+    if (not recursive and len(raw) < 240) or raw.startswith("\\\\?\\"):
         return path
     if raw.startswith("\\\\"):
         return Path("\\\\?\\UNC\\" + raw[2:])
@@ -1079,12 +1080,12 @@ def _extract_effect_source(package_bytes, source, entries):
                 target.write_bytes(package.read(info))
         if not _win_io_path(temporary / "effect.json").is_file() or not _win_io_path(temporary / "source/manifest.json").is_file():
             raise ValueError("format-3 Effect source archive is incomplete")
-        target_source = _win_io_path(source)
+        target_source = _win_io_path(source, recursive=True)
         if target_source.exists():
             shutil.rmtree(target_source)
         _win_io_path(temporary).replace(target_source)
     finally:
-        temp_io = _win_io_path(temporary)
+        temp_io = _win_io_path(temporary, recursive=True)
         if temp_io.exists():
             shutil.rmtree(temp_io, ignore_errors=True)
 

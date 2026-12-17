@@ -740,6 +740,7 @@ class EFF_OT_effect_research_report(bpy.types.Operator):
             text=bpy.data.texts.get(name) or bpy.data.texts.new(name)
             text.clear();text.write(json.dumps(report,ensure_ascii=False,indent=2))
             self.report({'INFO'},'报告已写入文本编辑器：'+name)
+            _warn_material_animation(self,None,report['animatedMaterialProperties'])
             return {'FINISHED'}
         except Exception as error:self.report({'ERROR'},str(error));return {'CANCELLED'}
 def module_items(self,context):
@@ -1287,12 +1288,31 @@ class EFF_OT_effect_assets_expand(bpy.types.Operator):
             return {'FINISHED'}
         except Exception as error:self.report({'ERROR'},str(error));return {'CANCELLED'}
 
+def _warn_material_animation(operator, edit, hits=None):
+    if hits is None:
+        if not any(o['classId'] == 74 for o in edit.objects.values()):
+            return
+        try:
+            playback = preview.playback
+            hits = playback.animated_material_properties(edit, playback.session(edit).clips(edit))
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+            operator.report({'WARNING'}, '无法核对材质动画绑定：' + str(error))
+            return
+    if not hits:
+        return
+    first = hits[0]
+    operator.report({'WARNING'}, f"动画 {first['clip']} 可能覆盖 {first['node']} 的 {first['property']} 静态值。"
+                    f"共 {len(hits)} 处，详见原始资源 / 动画报告中的 animatedMaterialProperties。")
+
+
 class EFF_OT_effect_export(bpy.types.Operator,ExportHelper):
     bl_idname='eiem.effect_export';bl_label='导出特效编辑';filename_ext='.effedit.json'
     def execute(self,context):
         try:
             root=active(context);ensure_project_source(root,migrate=True)
-            edit=synchronize(root);store(root,edit);assets.write_document(root,edit,self.filepath);return {'FINISHED'}
+            edit=synchronize(root);store(root,edit);assets.write_document(root,edit,self.filepath)
+            _warn_material_animation(self,edit)
+            return {'FINISHED'}
         except Exception as e:self.report({'ERROR'},str(e));return {'CANCELLED'}
 class EFF_OT_effect_build(bpy.types.Operator,ExportHelper):
     bl_idname='eiem.effect_build';bl_label='构建特效资源';filename_ext='.efffxbuild'
@@ -1305,6 +1325,7 @@ class EFF_OT_effect_build(bpy.types.Operator,ExportHelper):
             edit=synchronize(root);store(root,edit);compiler=effect_compiler(root)
             if not compiler.is_file():raise ValueError('请指定配套 AnimeStudio')
             self._job=tempfile.TemporaryDirectory(prefix='EFF-effect-build-');job=Path(self._job.name);assets.write_document(root,edit,job/'edits.json')
+            _warn_material_animation(self,edit)
             self._log=(job/'build.log').open('w',encoding='utf-8')
             self._process=subprocess.Popen([str(compiler),'--build-eff-effects',edit.state['source'],str(job/'edits.json'),str(Path(self.filepath).resolve())],stdout=self._log,stderr=self._log,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             self._root=root;_BUILD_RUNNING=True;self._owns_build=True;_EXPORT_JOB=self;root.eff_effect.status='正在离线构建…';self._timer=context.window_manager.event_timer_add(.1,window=context.window);context.window_manager.modal_handler_add(self)

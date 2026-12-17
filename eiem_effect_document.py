@@ -14,7 +14,7 @@ import re
 import struct
 import zlib
 
-EDITABLE = {4, 21, 114, 198, 199}
+EDITABLE = {4, 21, 23, 114, 137, 198, 199}
 LOCKED = {'m_GameObject', 'm_Script', 'm_Father', 'm_Children', 'm_ObjectHideFlags',
           'm_CorrespondingSourceObject', 'm_PrefabInstance', 'm_PrefabAsset'}
 MODULE_NAMES = {
@@ -97,6 +97,15 @@ def safe_path(directory, relative):
     return path
 
 
+def source_io_path(directory, relative):
+    # Keep portable identities unprefixed. Extend paths only at the I/O boundary.
+    if __package__:
+        from .eiem_format import _win_io_path
+    else:
+        from eiem_format import _win_io_path
+    return _win_io_path(safe_path(directory, relative))
+
+
 def compile_schema(nodes):
     stack, root = [], None
     for row in nodes:
@@ -123,18 +132,21 @@ def load_source(directory):
             from tools.nativepack.author_source import source_read_lock
         except ImportError:
             from nativepack.author_source import source_read_lock
+    def source_bytes(relative):
+        return source_io_path(directory, relative).read_bytes()
+
     directory = str(Path(directory).resolve())
     with source_read_lock(directory):
-        raw = safe_path(directory, 'effect.json').read_bytes()
-        baseline = safe_path(directory, 'source/manifest.json').read_bytes()
+        raw = source_bytes('effect.json')
+        baseline = source_bytes('source/manifest.json')
         catalog = json.loads(raw)
         require(catalog.get('format') == 'EFF_EFFECT_SOURCE' and catalog.get('version') == 1,
                 '请选择 .efffx 内的 effect.json')
-        receipt = json.loads(safe_path(directory, 'source/generated-files.json').read_bytes())
+        receipt = json.loads(source_bytes('source/generated-files.json'))
         require(receipt.get('format') == 'EFF_GENERATED_FILES/1', '缺少完整导出记录')
 
         def read(relative):
-            data = safe_path(directory, relative).read_bytes()
+            data = source_bytes(relative)
             require(digest(data) == receipt['files'].get(relative, '').upper(), '来源文件校验失败：' + relative)
             return data
 
@@ -266,6 +278,8 @@ class Editor:
         obj = self.objects[identity]
         if obj['classId'] not in EDITABLE or identity not in self.state['values'] or not path or path[0] in LOCKED:
             return False
+        if obj['classId'] in (23, 137) and path[0] != 'm_Materials':
+            return False
         # Keep managed registry membership/type descriptors, allow its data fields.
         if 'RefIds' in path:
             idx = path.index('RefIds')
@@ -371,6 +385,17 @@ class Editor:
             result['countCurve'].update(minMaxState=0, scalar=1.0)
         return result
 
+    def _check_renderer_fields(self, identity, value):
+        kind = self.objects[identity]['classId']
+        if kind not in (23, 137):
+            return
+        # A published skinned mesh may also point at an authored mesh clone.
+        allowed = {'m_Materials', 'm_Mesh'} if kind == 137 else {'m_Materials'}
+        original = self.state['original'][identity]
+        require(value.keys() == original.keys() and
+                all(value[key] == original[key] for key in original if key not in allowed),
+                '网格渲染器的只读字段被修改：' + identity)
+
     def export(self):
         if __package__:from . import eiem_effect_topology as topology
         else:import eiem_effect_topology as topology
@@ -392,6 +417,7 @@ class Editor:
             if value == self.state['original'][identity]:
                 continue
             require(self.objects[identity]['classId'] in EDITABLE, '只读对象被修改')
+            self._check_renderer_fields(identity, value)
             changes.append(dict(identity=identity, sourceDataSha256=self.state['hashes'][identity], data=copy.deepcopy(value)))
         operations = topology.export(self)
         if __package__:from . import eiem_effect_game_resources as game_resources
@@ -449,6 +475,7 @@ def apply_edit(state, edit):
             from nativepack import type_tree
         schema = type_tree.Schema.compile(
             candidate['schemas'][editor.objects[identity]['schema']]['nodes'])
+        editor._check_renderer_fields(identity, row['data'])
         type_tree.from_data(schema, _native_input(row['data']))
         candidate['values'][identity] = copy.deepcopy(row['data'])
 

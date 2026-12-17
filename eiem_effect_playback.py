@@ -329,6 +329,45 @@ def root_collection(root):
     return bpy.data.collections.get(root.get('eff_effect_collection')) or root.users_collection[0]
 
 
+def animated_material_properties(edit, clips):
+    # A binding alone can overwrite a value, including constant curves.
+    # Resolve against current PPtrs, never all materials sharing a property name.
+    if __package__:
+        from . import eiem_effect_resources as resources
+    else:
+        import eiem_effect_resources as resources
+    hits = {}
+    for identity, clip in clips.clips.items():
+        for binding in clip.bindings:
+            if binding.get('customType') != 22 or binding.get('isPPtrCurve'):
+                continue
+            nodes = clips.paths.get(binding['path'], [])
+            if len(nodes) != 1:
+                continue
+            for renderer in nodes[0]['components']:
+                if edit.objects.get(renderer, {}).get('classId') != binding['typeID']:
+                    continue
+                data = edit.state['values'].get(renderer, {})
+                for slot, ptr in enumerate(data.get('m_Materials', [])):
+                    mid = resources.target(edit, renderer, ptr)
+                    if not mid or edit.objects[mid]['classId'] != 21:
+                        continue
+                    attr = binding['attribute']
+                    target = timeline.material_property(edit.state['values'].get(mid, {}), attr)
+                    if not target:
+                        continue
+                    prop, group, _ = target
+                    channel = (attr >> 28) & 15
+                    component = ('xyzwrgba'[channel] if channel < 8 else '')
+                    key = (identity, renderer, slot, mid, prop)
+                    hit = hits.setdefault(key, dict(clip=clip.name, clipIdentity=identity,
+                        renderer=renderer, node=nodes[0]['name'], slot=slot,
+                        material=mid, property=prop, group=group, components=[]))
+                    if component and component not in hit['components']:
+                        hit['components'].append(component)
+    return list(hits.values())
+
+
 def research_report(root, edit):
     bridge = _module("eiem_effect_material")
     current = session(edit)
@@ -358,6 +397,7 @@ def research_report(root, edit):
             loop=clip.loop,scalarCurves=clip.total,bindings=bindings,warnings=clip.warnings))
     return dict(format='EFF_EFFECT_RESEARCH/1',source=edit.state['source'],prefab=edit.state['catalog']['prefab'],
         sourceManifestSha256=edit.state['sourceManifestSha256'],materials=materials,clips=tracks,
+        animatedMaterialProperties=animated_material_properties(edit, clips),
         renderers=current.reader.manifest['rendererUses'],warnings=clips.warnings,
         sourceWarnings=edit.state['catalog'].get('warnings', []),
         previewWarnings=root.get('预览未还原模块', ''),

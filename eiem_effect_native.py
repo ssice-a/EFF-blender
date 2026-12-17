@@ -64,13 +64,13 @@ class Reader:
     def __init__(self, edit):
         self.edit = edit
         self.source = Path(edit.state['source'])
-        self.manifest = json.loads((self.source / 'source/manifest.json').read_bytes())
-        self.receipt = json.loads((self.source / 'source/generated-files.json').read_bytes())['files']
+        self.manifest = json.loads(document.source_io_path(self.source, 'source/manifest.json').read_bytes())
+        self.receipt = json.loads(document.source_io_path(self.source, 'source/generated-files.json').read_bytes())['files']
         self.verified = set()
         self.schemas = {}
 
     def snapshot(self, spec):
-        path = document.safe_path(self.source, spec['file'])
+        path = document.source_io_path(self.source, spec['file'])
         if spec['file'] not in self.verified:
             signature = sha256_bytes(path.read_bytes()).hex().upper()
             document.require(signature == spec['sha256'].upper(), '原生底稿摘要不匹配：' + spec['file'])
@@ -110,7 +110,7 @@ class Reader:
             stream.seek(native['offset'])
             raw = stream.read(native['size'])
         if spec['schema'] not in self.schemas:
-            data = document.safe_path(self.source, spec['schema']).read_bytes()
+            data = document.source_io_path(self.source, spec['schema']).read_bytes()
             document.require(document.digest(data) == self.receipt[spec['schema']].upper(), '资源结构摘要不匹配')
             self.schemas[spec['schema']] = type_tree.Schema.compile(json.loads(data)['nodes'])
         return self.schemas[spec['schema']], raw

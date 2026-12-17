@@ -222,7 +222,16 @@ if __package__:
     from . import eiem_material_animation as material_animation
     from . import eiem_bone_animation as bone_animation
     from . import eiem_animation as animation_io
+    from . import eiem_face_rig as face_rig
+    from . import eiem_face_ui as face_ui
 else:
+    face_rig = sys.modules.get("eiem_face_rig")
+    if face_rig is None:
+        _face_rig_spec = importlib.util.spec_from_file_location(
+            "eiem_face_rig", Path(__file__).with_name("eiem_face_rig.py"))
+        face_rig = importlib.util.module_from_spec(_face_rig_spec)
+        sys.modules[_face_rig_spec.name] = face_rig
+        _face_rig_spec.loader.exec_module(face_rig)
     import eiem_animation_mod
     import eiem_export_review as export_review
     _release_spec = importlib.util.spec_from_file_location(
@@ -271,6 +280,13 @@ if not __package__:
         "eiem_animation", Path(__file__).with_name("eiem_animation.py"))
     animation_io = importlib.util.module_from_spec(_animation_spec)
     _animation_spec.loader.exec_module(animation_io)
+    face_ui = sys.modules.get("eiem_face_ui")
+    if face_ui is None:
+        _face_ui_spec = importlib.util.spec_from_file_location(
+            "eiem_face_ui", Path(__file__).with_name("eiem_face_ui.py"))
+        face_ui = importlib.util.module_from_spec(_face_ui_spec)
+        sys.modules[_face_ui_spec.name] = face_ui
+        _face_ui_spec.loader.exec_module(face_ui)
 
 
 # Preserve the standalone add-on's public Python surface for authoring scripts
@@ -1223,7 +1239,8 @@ def mesh_resource_collection(root_collection, section, payload):
     return collection
 
 
-def import_package(root, clean=False, include_physics=False, physics_file=""):
+def import_package(root, clean=False, include_physics=False, physics_file="",
+                   include_face=True, face_avatar_file=""):
     root = Path(root).resolve()
     parser = parse_ini(root)
     kind = format_io.package_kind(root, parser)
@@ -1844,6 +1861,29 @@ def import_package(root, clean=False, include_physics=False, physics_file=""):
                    for obj in meshes.values() if obj.get('eiem_part_section')]
     if part_owners:
         package_collection['eiem_part_owners'] = part_owners
+    if include_face and armatures_by_hierarchy:
+        explicit_face = bpy.path.abspath(face_avatar_file) if face_avatar_file else ""
+        if explicit_face:
+            if not Path(explicit_face).is_file():
+                raise ValueError(f"找不到表情 Avatar 文件：{explicit_face}")
+            # Parse once upfront so malformed explicit files always raise loudly.
+            face_rig.load_avatar_file(explicit_face)
+            bound_any = False
+            last_err = None
+            for rig in armatures_by_hierarchy.values():
+                try:
+                    face_rig.import_avatar_file(rig, explicit_face, enable_live=True, require_match=True)
+                    bound_any = True
+                except ValueError as err:
+                    last_err = err
+            if not bound_any:
+                raise ValueError(f"指定的表情 Avatar 未匹配到当前模型骨架：{explicit_face}" + (f" ({last_err})" if last_err else ""))
+        elif (root / "face" / "avatar.json").is_file() or (root / "face" / "presets.json").is_file():
+            for rig in armatures_by_hierarchy.values():
+                try:
+                    face_rig.auto_import_package_face(rig, root)
+                except ValueError:
+                    pass
     return len(meshes)
 
 
@@ -4875,7 +4915,7 @@ def _package_entry_type(obj):
     if obj.type == 'MESH' and effect_editor.root_of(obj) is None and (
             obj.data.get('eiem_section') or obj.find_armature() is not None):
         return 'MESH'
-    if obj.type == 'ARMATURE':
+    if obj.type == 'ARMATURE' and not obj.get('eiem_face_picker'):
         return 'RIG'
     return None
 
@@ -5413,17 +5453,25 @@ class EFF_OT_import(ImportHelper, bpy.types.Operator):
                                  description="导入可用的物理数据；没有物理数据的来源包仍可导入模型")
     physics_file: StringProperty(name="物理源文件", subtype="FILE_PATH",
                                 description="可选 components.json 或 .physics；留空使用包内声明")
+    include_face: BoolProperty(name="导入角色表情与控制", default=True,
+                               description="自动导入来源包中的 face/avatar.json 与原生表情预设并启用实时面部控制")
+    face_avatar_file: StringProperty(name="表情 Avatar JSON", subtype="FILE_PATH",
+                                     description="可选角色 SkeletalMorph Avatar JSON；留空自动读取包内 face/avatar.json")
 
     def draw(self, context):
         self.layout.prop(self, "clean")
         self.layout.prop(self, "include_physics")
         if self.include_physics:
             self.layout.prop(self, "physics_file")
+        self.layout.prop(self, "include_face")
+        if self.include_face:
+            self.layout.prop(self, "face_avatar_file")
 
     def execute(self, context):
         try:
             root = self.directory or os.path.dirname(self.filepath)
-            count = import_package(root, self.clean, self.include_physics, self.physics_file)
+            count = import_package(root, self.clean, self.include_physics, self.physics_file,
+                                   self.include_face, self.face_avatar_file)
             self.report({'INFO'}, "Imported %d EFF mesh resource(s)" % count)
             return {'FINISHED'}
         except Exception as error:
@@ -5895,6 +5943,7 @@ class EFF_OT_ignore_update_release(bpy.types.Operator):
 def menu_import(self, context):
     self.layout.operator(EFF_OT_import.bl_idname, text="EFF 来源包 / Format 3 Mod")
     self.layout.operator(EFF_OT_import_animation.bl_idname, text='EFF 动画（选中骨架）')
+    self.layout.operator('eiem.face_import_avatar', text='EFF 角色表情 Avatar（选中骨架）')
 
 
 def menu_export(self, context):
@@ -5963,6 +6012,7 @@ def register():
             handlers.append(_eiem_export_load_post)
     for cls in classes: bpy.utils.register_class(cls)
     shape_animation.register(sys.modules[__name__])
+    face_ui.register()
     material_animation.register(sys.modules[__name__])
     physics_authoring.register(globals())
     effect_editor.register()
@@ -6028,6 +6078,7 @@ def unregister():
             handlers.remove(_eiem_export_load_post)
     _eiem_export_load_post(None)
     shortcut_ui.unregister()
+    face_ui.unregister()
     shape_animation.unregister()
     material_editor.unregister()
     effect_editor.unregister()
