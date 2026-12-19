@@ -164,6 +164,42 @@ class MaterialFeatures(unittest.TestCase):
         material = {'eiem_baseline_json': '{"render_queue":"3020"}'}
         self.assertEqual(ui.actual_render_queue(material), 3020)
 
+    def test_actual_render_queue_preserves_custom_baseline_queue_on_npr_materials(self):
+        # Eyelash/eyebrow (2015), hair (2450), hairt (2985) carry _SurfaceType alongside
+        # a custom native m_CustomRenderQueue; untouched surface fields must keep it.
+        brow = {
+            'eiem_float._SurfaceType': '0',
+            'eiem_float._EnableAlphaTest': '0',
+            'eiem_baseline_json': '{"float._SurfaceType":"0","float._EnableAlphaTest":"0","renderQueue":"2015"}',
+        }
+        self.assertEqual(ui.actual_render_queue(brow), 2015)
+        hair = {
+            'eiem_float._SurfaceType': '0',
+            'eiem_baseline_json': '{"float._SurfaceType":"0","render_queue":"2450"}',
+        }
+        self.assertEqual(ui.actual_render_queue(hair), 2450)
+        hairt = {
+            'eiem_float._SurfaceType': '1',
+            'eiem_baseline_json': '{"float._SurfaceType":"1","m_CustomRenderQueue":"2985"}',
+        }
+        self.assertEqual(ui.actual_render_queue(hairt), 2985)
+        # Actively flipping _SurfaceType away from baseline updates the inferred queue,
+        # even when eiem_render_queue still holds the untouched baseline queue value.
+        brow['eiem_render_queue'] = '2015'
+        brow['eiem_float._SurfaceType'] = '1'
+        self.assertEqual(ui.actual_render_queue(brow), 3000)
+        # Explicit author queue edit distinct from baseline is respected.
+        brow['eiem_render_queue'] = '3050'
+        self.assertEqual(ui.actual_render_queue(brow), 3050)
+        # Shader-default sentinel '-1' with alpha-test flip infers cutout 2450.
+        cutout = {
+            'eiem_float._SurfaceType': '0',
+            'eiem_float._EnableAlphaTest': '1',
+            'eiem_render_queue': '-1',
+            'eiem_baseline_json': '{"float._SurfaceType":"0","float._EnableAlphaTest":"0","render_queue":"2015"}',
+        }
+        self.assertEqual(ui.actual_render_queue(cutout), 2450)
+
     def test_dynamic_fields_and_texture_transforms_stay_with_their_feature(self):
         material = character()
         for key, owner in (('eiem_value4._EmissionMapUVSpeed', 'vfx'),

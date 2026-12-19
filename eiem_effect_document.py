@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import struct
@@ -99,11 +100,18 @@ def safe_path(directory, relative):
 
 def source_io_path(directory, relative):
     # Keep portable identities unprefixed. Extend paths only at the I/O boundary.
+    path = safe_path(directory, relative)
     if __package__:
         from .eiem_format import _win_io_path
-    else:
+        return _win_io_path(path)
+    try:
         from eiem_format import _win_io_path
-    return _win_io_path(safe_path(directory, relative))
+        return _win_io_path(path)
+    except ImportError:
+        raw = str(path)
+        if os.name == 'nt' and len(raw) >= 240 and not raw.startswith('\\\\?\\'):
+            return Path('\\\\?\\UNC\\' + raw[2:] if raw.startswith('\\\\') else '\\\\?\\' + raw)
+        return path
 
 
 def compile_schema(nodes):

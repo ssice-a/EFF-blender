@@ -1177,8 +1177,8 @@ class NativeExportCoreTests(unittest.TestCase):
         namespace = dict(json=json, parse_json_property=lambda material, key, default:
                          json.loads(material.get(key, json.dumps(default))))
         namespace['preview_material_images'] = lambda material: {}
-        namespace['material_editor'] = SimpleNamespace(features=SimpleNamespace(
-            actual_render_queue=lambda material, baseline: int(material.get('eiem_render_queue', 2000))))
+        import eiem_material_features
+        namespace['material_editor'] = SimpleNamespace(features=eiem_material_features)
         payload = addon_function('material_override_payload', namespace)
         material = Material('Inner', dict(eiem_source='assets/source.mat',
                             eiem_baseline_json=json.dumps({'source': 'assets/source.mat'}),
@@ -1194,6 +1194,54 @@ class NativeExportCoreTests(unittest.TestCase):
         values, images = payload(unchanged, {}, force=False)
         self.assertIsNone(values)
         self.assertEqual(images, set())
+        # Editing an unrelated float on a baselined native material must NOT inject a
+        # synthetic render_queue=2000 that clobbers native 2015/2450/2985/-1 queues!
+        brow = Material('Brow', dict(eiem_source='assets/brow.mat',
+            eiem_baseline_json=json.dumps({'source': 'assets/brow.mat',
+                                            'float._SurfaceType': '0',
+                                            'float._Specular': '0.454'})))
+        brow['eiem_float._SurfaceType'] = '0'
+        brow['eiem_float._Specular'] = '0.5'
+        values, _images = payload(brow, {}, force=False)
+        self.assertIn('float._Specular=0.5', values)
+        self.assertFalse(any(line.startswith('render_queue=') for line in values), values)
+        # Changing _SurfaceType relative to baseline still emits inferred render_queue,
+        # even when eiem_render_queue equals baseline or was set to '-1'.
+        brow['eiem_render_queue'] = '-1'
+        brow['eiem_float._SurfaceType'] = '1'
+        values, _images = payload(brow, {}, force=False)
+        self.assertIn('render_queue=3000', values)
+        self.assertNotIn('render_queue=-1', values)
+        # Multi-submesh matched source slot preservation (both flat and real manifest.json schema).
+        self.assertEqual(exporter.inherited_source_material_slot(1, matched_slot=1), 1)
+        fake_source = SimpleNamespace(manifest={
+            'rendererUses': [
+                {'mesh': 'cab-a:10', 'materials': ['cab-b:100', 'cab-b:200']},
+            ]
+        })
+        self.assertEqual(
+            exporter._source_renderer_material_slot(fake_source, {'identity': 'cab-a:10'}, {'identity': 'cab-b:200'}),
+            1,
+        )
+        real_schema_source = SimpleNamespace(manifest={
+            'rendererUses': [
+                {
+                    'mesh': {'cab': 'CAB-a', 'pathId': 10, 'identity': 'cab-a:10', 'type': 'Mesh'},
+                    'materials': [
+                        {'slot': 0, 'pointer': {'cab': 'CAB-b', 'pathId': 100, 'identity': 'cab-b:100', 'type': 'Material'}},
+                        {'slot': 1, 'pointer': {'cab': 'CAB-b', 'pathId': 200, 'identity': 'cab-b:200', 'type': 'Material'}},
+                    ],
+                },
+            ]
+        })
+        self.assertEqual(
+            exporter._source_renderer_material_slot(real_schema_source, {'identity': 'cab-a:10'}, {'identity': 'cab-b:200'}),
+            1,
+        )
+        # Passing a non-dict object defensively returns None instead of raising AttributeError.
+        self.assertIsNone(
+            exporter._source_renderer_material_slot(real_schema_source, {'identity': 'cab-a:10'}, object())
+        )
 
     def test_native_texture_template_allows_two_material_variants(self):
         from PIL import Image

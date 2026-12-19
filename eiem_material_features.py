@@ -40,10 +40,6 @@ def actual_render_queue(material, baseline=None):
         value = int(numeric)
         return value if 0 <= value <= 5000 else None
 
-    authored = queue_value(material.get('eiem_render_queue'))
-    if authored is not None:
-        return authored
-
     def source_field(name, kind='float'):
         key = 'eiem_' + kind + '.' + name
         if key in material:
@@ -56,21 +52,39 @@ def actual_render_queue(material, baseline=None):
                   'float._EnableAlphaTest' in baseline or
                   'eiem_keyword._ALPHATEST_ON' in material or
                   'keyword._ALPHATEST_ON' in baseline)
+    transparent = truth(source_field('_SurfaceType')) if surface_known else False
+    clipped = (truth(source_field('_EnableAlphaTest')) or
+               truth(material.get('eiem_keyword._ALPHATEST_ON',
+                                  baseline.get('keyword._ALPHATEST_ON', '0')))) if clip_known else False
+    baseline_transparent = truth(baseline.get('float._SurfaceType', ''))
+    baseline_clipped = (truth(baseline.get('float._EnableAlphaTest', '')) or
+                        truth(baseline.get('keyword._ALPHATEST_ON', '')))
+    surface_edited = bool(baseline) and (
+        (surface_known and transparent != baseline_transparent) or
+        (clip_known and clipped != baseline_clipped)
+    )
+
+    baseline_queue = None
+    for key in ('render_queue', 'renderQueue', 'm_CustomRenderQueue', 'eiem_render_queue'):
+        value = queue_value(baseline.get(key))
+        if value is not None:
+            baseline_queue = value
+            break
+
+    authored = queue_value(material.get('eiem_render_queue'))
+    if authored is not None and (not surface_edited or authored != baseline_queue):
+        return authored
+
+    if not surface_edited and baseline_queue is not None:
+        return baseline_queue
+
     if surface_known or clip_known:
-        transparent = truth(source_field('_SurfaceType'))
-        clipped = (truth(source_field('_EnableAlphaTest')) or
-                   truth(material.get('eiem_keyword._ALPHATEST_ON',
-                                      baseline.get('keyword._ALPHATEST_ON', '0'))))
         if transparent:
             return 3000
         if clipped:
             return 2450
         return 2000
 
-    for key in ('render_queue', 'm_CustomRenderQueue', 'eiem_render_queue'):
-        value = queue_value(baseline.get(key))
-        if value is not None:
-            return value
     render_type = str(material.get('eiem_tag.RenderType',
                                    baseline.get('tag.RenderType', ''))).strip().lower()
     if render_type == 'transparent':

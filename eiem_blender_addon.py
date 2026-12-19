@@ -491,6 +491,8 @@ def load_material(root, section, values, textures=None, material_import=None):
         key: str(value) for key, value in values.items()
         if key not in ("path", "target.path", "target.asset", "overrides", "_native_bindings")
     }
+    if "renderQueue" in baseline and "render_queue" not in baseline:
+        baseline["render_queue"] = baseline["renderQueue"]
     for key, value in texture_bindings.items():
         baseline[key] = value
     if str(values.get("overrides", "false")).lower() == "true":
@@ -505,7 +507,15 @@ def load_material(root, section, values, textures=None, material_import=None):
         from .eiem_effect_scene_material import Import
         material_import = material_import or Import()
         if material_import.available(root):
-            material_import.capture(material)
+            record = material_import.capture(material)
+            if (isinstance(record, dict) and
+                    isinstance(record.get("value"), dict) and
+                    "m_CustomRenderQueue" in record["value"] and
+                    str(values.get("overrides", "false")).lower() != "true" and
+                    "render_queue" not in baseline):
+                baseline["render_queue"] = str(record["value"]["m_CustomRenderQueue"])
+                material["eiem_baseline_json"] = json.dumps(
+                    baseline, sort_keys=True, separators=(",", ":"))
     return material
 
 
@@ -3544,6 +3554,7 @@ def material_override_payload(material, images_by_section, force=False):
         "eiem_version", "eiem_name", "eiem_target_path", "eiem_target_asset",
         "eiem_texture_sections_json", "eiem_baseline_json",
         "eiem_material_file", "eiem_author_package", "eiem_native_id",
+        "eiem_renderQueue",
     }
     overrides = []
     referenced_images = set()
@@ -3553,7 +3564,7 @@ def material_override_payload(material, images_by_section, force=False):
             continue
         property_name = key[5:]
         value = str(raw_value)
-        if property_name == "render_queue":
+        if property_name == "render_queue" and value.strip() != "-1":
             value = str(material_editor.features.actual_render_queue(material, baseline))
         if property_name.startswith("texture."):
             if not value.strip():
@@ -3603,7 +3614,18 @@ def material_override_payload(material, images_by_section, force=False):
     source_changed = has_baseline and source != str(baseline.get("source", source))
     if not force and not source_changed and not overrides:
         return None, set()
-    if not any(key == "render_queue" for key, _value in overrides):
+    surface_keys = {"float._SurfaceType", "float._EnableAlphaTest", "keyword._ALPHATEST_ON"}
+    surface_changed = any(key in surface_keys for key, _value in overrides)
+    if surface_changed:
+        inferred_queue = str(material_editor.features.actual_render_queue(material, baseline))
+        replaced_sentinel = False
+        for idx, (k, v) in enumerate(overrides):
+            if k == "render_queue" and v.strip() == "-1":
+                overrides[idx] = ("render_queue", inferred_queue)
+                replaced_sentinel = True
+        if not replaced_sentinel and not any(key == "render_queue" for key, _value in overrides):
+            overrides.append(("render_queue", inferred_queue))
+    elif not has_baseline and not any(key == "render_queue" for key, _value in overrides):
         overrides.append(("render_queue",
                           str(material_editor.features.actual_render_queue(material, baseline))))
 

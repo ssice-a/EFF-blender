@@ -103,5 +103,68 @@ class PhysicsCompilerTests(unittest.TestCase):
         self.assertEqual(surface['serializeData']['clothType'].data, 1)
         self.assertEqual(decode(template_schema, encode(surface))['serializeData']['connectionMode'].data, 3)
 
+    def test_ignore_role_preserved_in_resource_layout(self):
+        writer = physics.Writer()
+        writer.text(physics.STRUCTURE); writer.text('rig-ignore')
+        writer.n(0); writer.n(0); writer.n(0)
+        writer.n(1); writer.text('grp-1'); writer.text('skirt'); writer.text('CAB-1')
+        writer.n(123); writer.n(1); writer.text('assets/skirt'); writer.text('Skirt_LOD0')
+        writer.n(3)
+        writer.text('root/fixed'); writer.n(physics.ROLE_CODE['FIXED'])
+        writer.text('root/fixed/move'); writer.n(physics.ROLE_CODE['MOVE'])
+        writer.text('root/fixed/ignore_branch'); writer.n(physics.ROLE_CODE['IGNORE'])
+        writer.n(0)
+        layout = physics.read_resource_layout(bytes(writer.data))
+        self.assertEqual(
+            layout['groups']['grp-1']['nodes'],
+            [('root/fixed', False), ('root/fixed/move', True), ('root/fixed/ignore_branch', 'IGNORE')],
+        )
+        # Reject duplicate bone path (even with different roles) and zero-MOVE groups.
+        dup_writer = physics.Writer()
+        dup_writer.text(physics.STRUCTURE); dup_writer.text('rig-dup')
+        dup_writer.n(0); dup_writer.n(0); dup_writer.n(0)
+        dup_writer.n(1); dup_writer.text('grp-dup'); dup_writer.text('skirt'); dup_writer.text('CAB-1')
+        dup_writer.n(123); dup_writer.n(1); dup_writer.text('assets/skirt'); dup_writer.text('Skirt_LOD0')
+        dup_writer.n(2)
+        dup_writer.text('root/b'); dup_writer.n(physics.ROLE_CODE['FIXED'])
+        dup_writer.text('root/b'); dup_writer.n(physics.ROLE_CODE['MOVE'])
+        dup_writer.n(0)
+        with self.assertRaises(ValueError):
+            physics.read_resource_layout(bytes(dup_writer.data))
+        nomove_writer = physics.Writer()
+        nomove_writer.text(physics.STRUCTURE); nomove_writer.text('rig-nomove')
+        nomove_writer.n(0); nomove_writer.n(0); nomove_writer.n(0)
+        nomove_writer.n(1); nomove_writer.text('grp-nm'); nomove_writer.text('skirt'); nomove_writer.text('CAB-1')
+        nomove_writer.n(123); nomove_writer.n(1); nomove_writer.text('assets/skirt'); nomove_writer.text('Skirt_LOD0')
+        nomove_writer.n(2)
+        nomove_writer.text('root/a'); nomove_writer.n(physics.ROLE_CODE['FIXED'])
+        nomove_writer.text('root/b'); nomove_writer.n(physics.ROLE_CODE['IGNORE'])
+        nomove_writer.n(0)
+        with self.assertRaises(ValueError):
+            physics.read_resource_layout(bytes(nomove_writer.data))
+
+    def test_sphere_collider_synthesizes_zero_span_capsule_when_no_sphere_donor(self):
+        ptr = {'m_FileID': 1, 'm_PathID': 77}
+        vec3 = lambda name: schema('Vector3f', name, [schema('float', 'x'), schema('float', 'y'), schema('float', 'z')])
+        cap_schema = schema('MonoBehaviour', 'Base', [
+            ref('m_GameObject'), schema('bool', 'm_Enabled'), ref('m_Script'), schema('string', 'm_Name'),
+            vec3('center'), vec3('size'),
+            schema('int', 'direction'), schema('int', 'reverseDirection'),
+            schema('int', 'radiusSeparation'), schema('int', 'alignedOnCenter'),
+        ])
+        donor_cap = from_data(cap_schema, dict(
+            m_GameObject=ptr, m_Enabled=1, m_Script=ptr, m_Name='donor_cap',
+            center={'x': 1.0, 'y': 2.0, 'z': 3.0}, size={'x': 0.05, 'y': 0.09, 'z': 0.40},
+            direction=0, reverseDirection=1, radiusSeparation=1, alignedOnCenter=0,
+        ))
+        effective = {'name': 'SphereSynth', 'shape': 'CAPSULE', 'radius': 0.08,
+                     'endRadius': 0.08, 'span': 0.0, 'alignedOnCenter': True}
+        synth = physics.collider_template(donor_cap, effective)
+        self.assertAlmostEqual(synth['size']['x'].data, 0.08, places=6)
+        self.assertAlmostEqual(synth['size']['y'].data, 0.08, places=6)
+        self.assertAlmostEqual(synth['size']['z'].data, 0.16, places=6)
+        self.assertEqual(synth['radiusSeparation'].data, 0)
+        self.assertEqual(synth['alignedOnCenter'].data, 1)
+
 
 if __name__ == '__main__': unittest.main()

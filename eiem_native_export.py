@@ -1736,7 +1736,7 @@ def material_source(primary, material, cache, package_info=None):
     return cache[package]
 
 
-def validate_export_material_sources(primary, materials, cache):
+def validate_export_material_sources(primary, materials, cache, records=None):
     """Reject material identities that cannot be resolved before publishing.
 
     Format 3 stores sparse material edits, so scalar-only edits previously
@@ -1754,8 +1754,10 @@ def validate_export_material_sources(primary, materials, cache):
                 're-import the material from a complete EFFSOURCE package')
         try:
             donor = material_source(primary, material, cache, package_info)
-            donor.resolve('Material', path, asset)
+            resolved = donor.resolve('Material', path, asset)
             sources[material.as_pointer()] = donor
+            if records is not None:
+                records[material.as_pointer()] = resolved
         except Exception as error:
             raise ValueError(
                 f'{material.name}: Material source could not be resolved in its local EFFSOURCE: '
@@ -1815,20 +1817,71 @@ def split_material(author):
         yield slot, part
 
 
-def inherited_source_material_slot(author_slot):
+def inherited_source_material_slot(author_slot, matched_slot=None):
     """Return the source Renderer slot for an inherited split Part.
 
     ``author_slot`` belongs to the Blender Mesh and is only used to select
-    geometry and the author's material while splitting SubMeshes.  It is not
-    a slot number in the game's Renderer.  Format 3 currently has no Blender
-    mapping for a source Renderer with several materials, so inherited Parts
-    target the source Renderer default slot.  A hand-authored ``material`` or
-    ``material_slot`` in mod.ini remains the explicit escape hatch for that
-    advanced case.
+    geometry and the author's material while splitting SubMeshes.  When a
+    multi-submesh source Renderer matches an author Material to a specific
+    source slot (e.g. two-submesh brow/fur meshes), preserve that matched
+    slot; otherwise fall back to slot 0.
     """
     if not isinstance(author_slot, int) or isinstance(author_slot, bool) or author_slot < 0:
         raise ValueError('作者材质槽编号无效')
+    if isinstance(matched_slot, int) and not isinstance(matched_slot, bool) and matched_slot >= 0:
+        return matched_slot
     return 0
+
+
+def _source_renderer_material_slot(source, target, material_record):
+    """Match an author Material to its source Renderer slot index when unambiguous."""
+    if not source or not isinstance(target, dict) or not isinstance(material_record, dict):
+        return None
+    manifest = getattr(source, 'manifest', None) or {}
+
+    def _ref_identity(ref):
+        if isinstance(ref, dict):
+            ptr = ref.get('pointer')
+            if isinstance(ptr, dict):
+                ident = ptr.get('identity') or ptr.get('resource')
+                if ident:
+                    return str(ident).casefold()
+                if ptr.get('cab') and ptr.get('pathId') is not None:
+                    return f"{ptr['cab']}:{ptr['pathId']}".casefold()
+            ident = ref.get('identity') or ref.get('resource')
+            if ident:
+                return str(ident).casefold()
+            if isinstance(ptr, str) and ptr:
+                return ptr.casefold()
+            native = ref.get('native')
+            if isinstance(native, dict) and native.get('cab') and native.get('pathId') is not None:
+                return f"{native['cab']}:{native['pathId']}".casefold()
+            if ref.get('cab') and ref.get('pathId') is not None:
+                return f"{ref['cab']}:{ref['pathId']}".casefold()
+            return ''
+        return str(ref or '').casefold()
+
+    target_id = _ref_identity(target)
+    if not target_id:
+        return None
+    mat_id = _ref_identity(material_record)
+    if not mat_id:
+        return None
+    matched_slots = set()
+    for use in manifest.get('rendererUses', ()):
+        if _ref_identity(use.get('mesh')) != target_id:
+            continue
+        mats = use.get('materials') or ()
+        if len(mats) <= 1:
+            continue
+        for idx, entry in enumerate(mats):
+            slot_idx = entry.get('slot', idx) if isinstance(entry, dict) else idx
+            if not isinstance(slot_idx, int) or isinstance(slot_idx, bool) or slot_idx < 0:
+                slot_idx = idx
+            if _ref_identity(entry) == mat_id:
+                matched_slots.add(slot_idx)
+                break
+    return next(iter(matched_slots)) if len(matched_slots) == 1 else None
 
 
 def apply_part_material_scope(part, original, scope):
@@ -2912,7 +2965,9 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
     texture_inputs = {}
     texture_cache = {}
     material_sources = {}
-    resolved_materials = validate_export_material_sources(source, selected_materials, material_sources)
+    resolved_material_records = {}
+    resolved_materials = validate_export_material_sources(
+        source, selected_materials, material_sources, records=resolved_material_records)
     snapshots, part_cache, snapshot_rigs = {}, {}, {}
     skin_cache = {}
     from . import eiem_shortcut_ui
@@ -3130,10 +3185,15 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                             for option_index, variant in enumerate(variants):
                                 variant_id = pid + '_switch_' + switch['identity'] + '_' + str(option_index)
                                 mid = material_sections[variant.as_pointer()]
+                                matched_slot = (
+                                    _source_renderer_material_slot(
+                                        source, target, resolved_material_records.get(variant.as_pointer()))
+                                    if len(splits) > 1 else None
+                                )
                                 part = dict(common,partId=variant_id,
                                     authorData=author_data,
                                     visibilityBindings=bindings+[dict(variable=switch['variable'],visible=[option_index])],
-                                    materialSlot=original.get('eiem_material_slot', inherited_source_material_slot(slot)))
+                                    materialSlot=original.get('eiem_material_slot', inherited_source_material_slot(slot, matched_slot)))
                                 if preserved_controls:
                                     control_mesh_id = str(original.get('eiem_controls_mesh_id', original.name))
                                     expressions = preserved_controls['visibility'].get(control_mesh_id, {})
@@ -3150,10 +3210,15 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                         else:
                             selected_material=variants[0] if switch else mat
                             mid=material_sections[selected_material.as_pointer()]
+                            matched_slot = (
+                                _source_renderer_material_slot(
+                                    source, target, resolved_material_records.get(selected_material.as_pointer()))
+                                if len(splits) > 1 else None
+                            )
                             part=dict(common,partId=pid,
                                       authorData=author_data,
                                       visibilityBindings=bindings,
-                                      materialSlot=original.get('eiem_material_slot', inherited_source_material_slot(slot)))
+                                      materialSlot=original.get('eiem_material_slot', inherited_source_material_slot(slot, matched_slot)))
                             if preserved_controls:
                                 control_mesh_id = str(original.get('eiem_controls_mesh_id', original.name))
                                 expressions = preserved_controls['visibility'].get(control_mesh_id, {})
@@ -3263,6 +3328,8 @@ def _export_native_package(addon, destination, mesh_objects, *, modules, dll,
                      if node.role == 'MOVE' and node.bone_id in table}
             if paths & used_by_rig[rig]:
                 physics_objects.append(group)
+            elif paths:
+                print(f"[EFF] 提示：物理组 '{group.name}' 的运动骨骼无导出网格权重且未被显式选中，已跳过导出。")
         if physics_objects:
             from importlib import import_module
             physics = import_module(modules['author_source'].__package__ + '.physics')
